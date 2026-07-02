@@ -4,8 +4,9 @@ import { McpMatrix } from "./McpMatrix";
 import { TelemetryToggle } from "./TelemetryToggle";
 import { AboutPanel } from "./AboutPanel";
 import { AccountList } from "./AccountList";
+import { TrustPanel } from "./TrustPanel";
 
-type SettingsTab = "agents" | "accounts" | "mcp" | "privacy" | "about";
+type SettingsTab = "agents" | "accounts" | "mcp" | "security" | "privacy" | "about";
 
 export function Settings({ onClose }: { onClose: () => void }) {
   const [tab, setTab] = useState<SettingsTab>("agents");
@@ -57,6 +58,16 @@ export function Settings({ onClose }: { onClose: () => void }) {
               MCP servers
             </span>
             <span
+              className={`settings-tab${tab === "security" ? " on" : ""}`}
+              role="tab"
+              aria-selected={tab === "security"}
+              tabIndex={tab === "security" ? 0 : -1}
+              onClick={() => setTab("security")}
+              onKeyDown={(e) => e.key === "Enter" && setTab("security")}
+            >
+              Security
+            </span>
+            <span
               className={`settings-tab${tab === "privacy" ? " on" : ""}`}
               role="tab"
               aria-selected={tab === "privacy"}
@@ -91,6 +102,16 @@ export function Settings({ onClose }: { onClose: () => void }) {
           )}
           {tab === "accounts" && <AccountList />}
           {tab === "mcp" && <McpMatrix />}
+          {tab === "security" && (
+            <>
+              <p className="settings-intro">
+                Multi-agent trust boundaries. Turn on private mode to run sensitive work in a
+                local silo that no other agent can read. Off by default; when off, every agent
+                behaves normally.
+              </p>
+              <TrustPanel />
+            </>
+          )}
           {tab === "privacy" && (
             <>
               <p className="settings-intro">
