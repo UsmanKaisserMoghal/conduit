@@ -701,7 +701,15 @@ here:**
 
 ---
 
-## Phase 7 — SPEC-E: awareness / capability cards, tier-labeled
+## Phase 7 — SPEC-E: awareness / capability cards, tier-labeled — ✅ DONE (2026-07-05)
+
+`fleet_roster`/`fleet_capabilities` kept Conductor-only (not added to
+`WORKER_ALLOWED`) — the design's Phase 7 task list doesn't ask for worker
+access, and expanding worker capabilities is a security-relevant decision
+better made explicitly if a concrete need shows up, not by default. "A
+non-opted-in custom session does not appear" holds structurally: only
+`fleet_spawn` ever writes a Mission record, so a manual session (even one
+opted into the mailbox via `channels`) simply has none to surface.
 
 ### Task checklist
 
@@ -728,12 +736,13 @@ here:**
 
 ### Acceptance criteria
 
-- [ ] `fleet_capabilities()` output includes a `tier` field for all five
+- [x] `fleet_capabilities()` output includes a `tier` field for all five
       adapters, and Antigravity's card explicitly says `"mailbox": false,
-      "structured_result": false`.
-- [ ] A test (`agent::capability_cards_are_tier_labeled_and_complete`) asserts
-      all five `AgentId` variants have a card with a valid `tier` in `{1,2,3}`
-      matching the table in design doc §1.
+      "structuredResult": false`.
+- [x] `agent::capability_cards_are_tier_labeled_and_complete` asserts all five
+      `AgentId` variants have a card with a valid `tier` in `{1,2,3}` matching
+      the table in design doc §1; `capability_cards_state_tier_2_3_asymmetry_explicitly`
+      pins invariant 9 directly.
 
 ---
 

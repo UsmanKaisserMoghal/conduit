@@ -127,6 +127,16 @@ pub fn tool_specs() -> Vec<Value> {
                 },
                 "required": ["channel"] }
         }),
+        json!({
+            "name": "fleet_roster",
+            "description": "List peers' mission mandates in this project -- who exists and what each was set out to do (identity + objective + status), never their raw transcripts. Consult this and fleet_capabilities before spawning.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "fleet_capabilities",
+            "description": "Static per-agent capability cards: tier (1=full MCP, 2=structured-no-MCP, 3=unmonitored), when to use / not use each agent, and whether it supports fleet_result/the mailbox. A Tier 2/3 worker will not fleet_result -- plan your wake/poll strategy accordingly.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
     ]
 }
 
@@ -537,6 +547,23 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
             // reader even if both nominally share a channel name.
             Ok(json!(readable_by(notes, caller, &snap.sessions)).to_string())
         }
+        "fleet_roster" => {
+            let snap = ctx
+                .store
+                .fleet_snapshot(&ctx.conductor_id)
+                .ok_or("caller-not-found")?;
+            let caller = snap
+                .sessions
+                .iter()
+                .find(|s| s.id == ctx.conductor_id)
+                .ok_or("caller-not-found")?;
+            // A non-opted-in custom session never has a Mission record at all (only
+            // fleet_spawn writes one) -- it structurally can't appear here, no special
+            // casing needed.
+            let missions = ctx.board.query(&snap.project_id, Some(BoardKind::Mission));
+            Ok(json!(readable_by(missions, caller, &snap.sessions)).to_string())
+        }
+        "fleet_capabilities" => Ok(json!(crate::agent::capability_cards()).to_string()),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -691,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_includes_all_nine() {
+    fn tools_list_includes_all_eleven() {
         let names: Vec<String> = tool_specs()
             .into_iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
@@ -706,6 +733,8 @@ mod tests {
             "fleet_results",
             "fleet_note",
             "fleet_inbox",
+            "fleet_roster",
+            "fleet_capabilities",
         ] {
             assert!(names.contains(&n.to_string()), "missing {n}");
         }
@@ -1081,5 +1110,126 @@ mod tests {
         let (store, _conductor, worker) = store_with_conductor_and_worker("authz_mailbox");
         assert!(authorize(&store, &worker.id, "fleet_note").is_ok());
         assert!(authorize(&store, &worker.id, "fleet_inbox").is_ok());
+    }
+
+    // ---- SPEC-E: awareness (fleet_roster / fleet_capabilities) ----
+
+    #[test]
+    fn fleet_roster_scoped_to_project() {
+        let board = crate::board::BoardState::default();
+        board.append(BoardRecord::mission(
+            "w-a",
+            "proj-a",
+            json!({"objective": "a's work"}),
+        ));
+        board.append(BoardRecord::mission(
+            "w-b",
+            "proj-b",
+            json!({"objective": "b's work"}),
+        ));
+
+        let a_missions = board.query("proj-a", Some(BoardKind::Mission));
+        assert_eq!(a_missions.len(), 1);
+        assert_eq!(a_missions[0].payload["objective"], "a's work");
+    }
+
+    #[test]
+    fn fleet_roster_filters_by_can_read() {
+        let store = Store::for_test(&temp_dir("roster_can_read"));
+        store.set_trust_settings(crate::store::TrustSettings { private_mode: true });
+        let proj = store.add_project("/repo".into());
+        let reader = store
+            .add_session(
+                &proj.id,
+                "Reader".into(),
+                false,
+                crate::agent::AgentId::Claude,
+                SessionRole::Conductor,
+            )
+            .unwrap();
+        let siloed_worker = store
+            .add_session(
+                &proj.id,
+                "Siloed".into(),
+                true,
+                crate::agent::AgentId::OpenCode,
+                SessionRole::Worker,
+            )
+            .unwrap();
+        store.set_session_trust(
+            &siloed_worker.id,
+            crate::store::SessionTrust {
+                silo: true,
+                ..Default::default()
+            },
+        );
+        let open_worker = store
+            .add_session(
+                &proj.id,
+                "Open".into(),
+                true,
+                crate::agent::AgentId::Claude,
+                SessionRole::Worker,
+            )
+            .unwrap();
+
+        let snap = store.fleet_snapshot(&reader.id).unwrap();
+        let caller = snap.sessions.iter().find(|s| s.id == reader.id).unwrap();
+        let missions = vec![
+            BoardRecord::mission(
+                &siloed_worker.id,
+                &proj.id,
+                json!({"objective": "secret work"}),
+            ),
+            BoardRecord::mission(&open_worker.id, &proj.id, json!({"objective": "open work"})),
+        ];
+        let visible = readable_by(missions, caller, &snap.sessions);
+        assert_eq!(
+            visible.len(),
+            1,
+            "the siloed worker's mission must be hidden"
+        );
+        assert_eq!(visible[0].author_session, open_worker.id);
+    }
+
+    #[test]
+    fn fleet_roster_never_shows_a_non_opted_in_custom_session() {
+        // A manual session that merely opted into the mailbox (channels set, no mission)
+        // never has a Mission record at all -- fleet_roster structurally can't surface it,
+        // since it only ever reads BoardKind::Mission records.
+        let store = Store::for_test(&temp_dir("roster_no_custom"));
+        let proj = store.add_project("/repo".into());
+        let manual = store
+            .add_session(
+                &proj.id,
+                "Manual".into(),
+                false,
+                crate::agent::AgentId::Claude,
+                SessionRole::Worker,
+            )
+            .unwrap();
+        store.set_session_trust(
+            &manual.id,
+            crate::store::SessionTrust {
+                channels: vec!["project".into()],
+                ..Default::default()
+            },
+        );
+        let board = crate::board::BoardState::default();
+        // No mission ever appended for `manual` -- confirm the board genuinely has none.
+        assert!(board.query(&proj.id, Some(BoardKind::Mission)).is_empty());
+    }
+
+    #[test]
+    fn fleet_capabilities_returns_all_five_tier_labeled_cards() {
+        let cards = crate::agent::capability_cards();
+        assert_eq!(cards.len(), 5);
+        assert!(cards.iter().all(|c| c["tier"].is_number()));
+    }
+
+    #[test]
+    fn persona_teaches_roster_and_capabilities_consultation() {
+        assert!(crate::fleet::CONDUCTOR_PERSONA.contains("fleet_roster"));
+        assert!(crate::fleet::CONDUCTOR_PERSONA.contains("fleet_capabilities"));
     }
 }

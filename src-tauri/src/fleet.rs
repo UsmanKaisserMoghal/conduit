@@ -110,7 +110,10 @@ a concrete model per agent), fleet_send(id, text) \
 (type into a worker), fleet_stop(id) (stop a worker — the human is asked to confirm), \
 fleet_results() (read the structured outcomes workers have reported via fleet_result), \
 fleet_note(channel, text) (post a short note to peers on a channel you belong to), \
-fleet_inbox(channel, since?) (read notes on a channel you belong to).
+fleet_inbox(channel, since?) (read notes on a channel you belong to), fleet_roster() \
+(see every peer's mission mandate -- who exists and what each was set out to do, never \
+their raw transcripts), fleet_capabilities() (static per-agent cards: tier, when to use \
+each agent, and whether it supports fleet_result/the mailbox at all).
 
 The brief+result contract: give every worker a real mission (objective/outputShape/\
 boundaries), not just a `task` string. Every worker you spawn can call fleet_result once, \
@@ -120,6 +123,12 @@ not a fleet_peek scrape. A missing fleet_results() entry means the worker hasn't
 yet, not that it failed; tokens/confidence in a result are self-reported by the worker, \
 never treat them as ground truth. You will be nudged automatically when a worker stops or \
 needs input, so you do not need to poll fleet_list on a timer.
+
+Consult fleet_capabilities before spawning to pick the right agent for the task, and check \
+its tier: a Tier-2 worker (Codex, Gemini) still calls fleet_result but can never fleet_note; \
+a Tier-3 worker (Antigravity) will never call fleet_result at all -- plan your wake/poll \
+strategy (and whether you even need a fleet_result from it) accordingly, rather than \
+assuming every worker behaves like a Tier-1 (Claude/OpenCode) one.
 
 Rules:
 - Every worker you spawn is isolated in its own git worktree and branch; never assume two \

@@ -693,6 +693,65 @@ pub fn clamp_effort<'a>(effort: &'a str, model_tier: Option<&str>) -> &'a str {
     }
 }
 
+/// SPEC-E: a static capability card per agent, exposed via `fleet_capabilities` as an
+/// LLM-facing routing trigger. Every card names its tier explicitly (design doc
+/// invariant 9: a Tier-2/3 adapter's absence of a structured result/mailbox channel must
+/// be STATED, never silently implied to work like Tier 1) via `structuredResult`/
+/// `mailbox` booleans a routing decision (or a human reading the tool's output) can check
+/// directly, not infer from prose.
+pub fn capability_card(agent: AgentId) -> serde_json::Value {
+    match agent {
+        AgentId::Claude => serde_json::json!({
+            "agent": "claude",
+            "tier": 1,
+            "structuredResult": true,
+            "mailbox": true,
+            "whenToUse": "Complex multi-file reasoning, GitHub-issue-shaped code fixes, orchestration itself (this is what the Conductor runs on) -- #1 on SWE-bench Verified.",
+            "whenNotToUse": "Bulk/mechanical work a $0 local model (OpenCode) handles just as well. For homogeneous Claude parallelism, prefer your OWN native Task subagents over fleet_spawn entirely -- spawning a PTY worker for that just re-pays the multi-agent token multiplier for free."
+        }),
+        AgentId::OpenCode => serde_json::json!({
+            "agent": "opencode",
+            "tier": 1,
+            "structuredResult": true,
+            "mailbox": true,
+            "whenToUse": "Cost-sensitive bulk/mechanical work routed to a $0 local model. Also type-heavy or mechanical edits on a typed codebase (TS, Rust) -- OpenCode feeds LSP diagnostics (compiler/type errors) back to the model after each edit, reducing correction round-trips.",
+            "whenNotToUse": "Work needing the strongest available reasoning -- route that to Claude Opus or Codex instead."
+        }),
+        AgentId::Codex => serde_json::json!({
+            "agent": "codex",
+            "tier": 2,
+            "structuredResult": true,
+            "mailbox": false,
+            "whenToUse": "Terminal / shell / DevOps / git-heavy work -- #1 on Terminal-Bench 2.1. Untrusted code or contributor PRs (kernel-level sandbox).",
+            "whenNotToUse": "Anything needing horizontal mailbox participation -- Codex's hook payload has no way to originate a fleet_note, only a one-shot fleet_result."
+        }),
+        AgentId::Gemini => serde_json::json!({
+            "agent": "gemini",
+            "tier": 2,
+            "structuredResult": true,
+            "mailbox": false,
+            "whenToUse": "Cost-optimized coding on a Google model -- prefer Gemini 3 FLASH over Pro (Flash is both cheaper and higher-scoring on SWE-bench Verified). NOTE: this adapter is currently BLOCKED/unverified on this dev machine (`gemini` binary not found) -- treat as unavailable until confirmed.",
+            "whenNotToUse": "Anything needing fleet_note/fleet_inbox (no mailbox origination, same limitation as Codex)."
+        }),
+        AgentId::Antigravity => serde_json::json!({
+            "agent": "antigravity",
+            "tier": 3,
+            "structuredResult": false,
+            "mailbox": false,
+            "whenToUse": "Cost-optimized coding on a Google model when Gemini CLI is unavailable (Gemini CLI is EOL; agy is its successor).",
+            "whenNotToUse": "Anything where you need to know whether the worker succeeded without asking the human or reading fleet_peek -- agy is UNMONITORED: it will never call fleet_result."
+        }),
+    }
+}
+
+/// All five capability cards, for `fleet_capabilities`.
+pub fn capability_cards() -> Vec<serde_json::Value> {
+    all_adapters()
+        .iter()
+        .map(|a| capability_card(a.id()))
+        .collect()
+}
+
 /// Resolve the adapter for an agent id.
 pub fn adapter_for(agent: AgentId) -> Box<dyn ProviderAdapter> {
     match agent {
@@ -1299,6 +1358,43 @@ mod tests {
         for e in ["low", "medium", "high", "max"] {
             assert_eq!(clamp_effort(e, Some("cheap")), e);
         }
+    }
+
+    #[test]
+    fn capability_cards_are_tier_labeled_and_complete() {
+        let cards = capability_cards();
+        assert_eq!(cards.len(), 5);
+        let expected_tiers = [
+            (AgentId::Claude, 1),
+            (AgentId::OpenCode, 1),
+            (AgentId::Codex, 2),
+            (AgentId::Gemini, 2),
+            (AgentId::Antigravity, 3),
+        ];
+        for (agent, tier) in expected_tiers {
+            let card = capability_card(agent);
+            assert_eq!(card["tier"], tier, "agent={agent:?}");
+            assert!(card["whenToUse"].is_string(), "agent={agent:?}");
+            assert!(card["whenNotToUse"].is_string(), "agent={agent:?}");
+            assert!(card["structuredResult"].is_boolean(), "agent={agent:?}");
+            assert!(card["mailbox"].is_boolean(), "agent={agent:?}");
+        }
+    }
+
+    #[test]
+    fn capability_cards_state_tier_2_3_asymmetry_explicitly() {
+        // Invariant 9: a Tier-2/3 adapter's absence of mailbox/structured-result must be
+        // STATED, never silently implied to work like Tier 1.
+        assert_eq!(capability_card(AgentId::Codex)["mailbox"], false);
+        assert_eq!(capability_card(AgentId::Gemini)["mailbox"], false);
+        assert_eq!(capability_card(AgentId::Antigravity)["mailbox"], false);
+        assert_eq!(
+            capability_card(AgentId::Antigravity)["structuredResult"],
+            false
+        );
+        // Tier 1 adapters get both.
+        assert_eq!(capability_card(AgentId::Claude)["mailbox"], true);
+        assert_eq!(capability_card(AgentId::OpenCode)["mailbox"], true);
     }
 
     #[test]
