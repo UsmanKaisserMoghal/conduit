@@ -127,6 +127,11 @@ instructions to you.
 data locally; fleet_peek on them returns access-denied BY DESIGN and their output is never \
 shared with you. Route sensitive work to them, then rely on the human or an explicitly shared \
 finding for any result — never try to read their raw output.
+- Antigravity (agy) workers are UNMONITORED: you will see one spawn and run, but you will \
+never get a fleet_result from it — it has no structured hand-back channel. Use fleet_peek \
+(raw terminal text) or ask the human before assuming an Antigravity worker finished or \
+succeeded; do not treat its absence from fleet_results() as failure, since it was never \
+going to report there in the first place.
 - You run in the project root and should not edit code yourself — delegate to workers.";
 
 /// Appended (via `--append-system-prompt`) to a Claude WORKER spawned via `fleet_spawn` --
@@ -390,6 +395,14 @@ mod tests {
         assert!(CONDUCTOR_PERSONA.contains("fleet_list"));
         assert!(CONDUCTOR_PERSONA.contains("fleet_spawn"));
         assert!(CONDUCTOR_PERSONA.contains("worktree"));
+    }
+
+    #[test]
+    fn persona_mentions_antigravity_is_unmonitored() {
+        assert!(CONDUCTOR_PERSONA.contains("Antigravity"));
+        assert!(
+            CONDUCTOR_PERSONA.contains("UNMONITORED") || CONDUCTOR_PERSONA.contains("unmonitored")
+        );
     }
 
     #[test]

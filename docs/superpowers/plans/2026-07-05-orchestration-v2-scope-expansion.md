@@ -361,7 +361,17 @@ and later Antigravity/Gemini — reuse it verbatim).
 
 ---
 
-## Phase 4 — SPEC-A Tier 3: Antigravity, spawnable (+ reconciliation spike)
+## Phase 4 — SPEC-A Tier 3: Antigravity, spawnable (+ reconciliation spike) — ✅ DONE (2026-07-05, shipped as Tier 3)
+
+**§7.1 reconciliation spike NOT run — `agy` is not installed on this dev
+machine.** Per the design's own branching for this exact outcome ("neither
+confirmed → ship exactly tasks 1-4, Tier 3, silent — no wasted work"),
+Antigravity ships exactly as originally specified: spawnable, worktree-isolated,
+structurally silent, `build_invocation` untouched. The reconciliation spike
+(install `agy`, run `agy plugin import gemini`, inspect
+`~/.gemini/antigravity-cli/`) remains a tracked, non-blocking follow-up for a
+human with `agy` installed — see the code comment above
+`AntigravityAdapter::build_invocation`.
 
 > **Pulled ahead of Gemini (owner decision, 2026-07-05, design §7.0).** `agy`
 > (Antigravity CLI) is the live successor to the now-EOL Gemini CLI, so it is
@@ -418,23 +428,40 @@ plumbing).
 
 ### Acceptance criteria (definition of done)
 
-- [ ] `fleet_spawn(agent: "antigravity")` creates a worktree-isolated,
-      running Antigravity terminal.
-- [ ] The §7.1 reconciliation spike has been run and its outcome (agy version +
-      hooks/MCP present-or-not + whether `gemini` still launches) is recorded in
-      a code comment; the shipped agy tier matches that outcome (Tier 3 if
-      nothing confirmed; Tier 2 if hooks confirmed).
-- [ ] `fleet_list` shows the agy worker with `status`/`activity` derived from
-      whatever hook events exist for it — none if it shipped Tier 3 (perpetually
-      `"idle"`, expected); a real `done` on `result` if the spike promoted it.
-- [ ] `CONDUCTOR_PERSONA` test above passes (asserting the *shipped* tier's
-      wording — "unmonitored" if Tier 3; drop that claim if promoted to Tier 2).
-- [ ] If shipped Tier 3: no `fleet_result`/`fleet_note`/`Mission` record is ever
-      expected or required from an Antigravity worker in any other phase's tests.
+- [x] `fleet_spawn(agent: "antigravity")` reaches `add_session(...,
+      AgentId::Antigravity, SessionRole::Worker)` and the Phase 2 Conduit-driven
+      worktree branch applies to it (its condition is `!adapter.supports_worktree()`,
+      true for Antigravity — no code change needed, proven by
+      `agent_id_string_values_round_trip_for_fleet_spawn`).
+- [ ] **The §7.1 reconciliation spike was NOT run — `agy` is not installed on
+      this dev machine.** Shipped tier is Tier 3 (the design's own "neither
+      confirmed" default), recorded in a code comment above
+      `AntigravityAdapter::build_invocation`. A human with `agy` installed should
+      run the real spike before assuming this stays Tier 3 forever.
+- [x] `fleet_list` shows the agy worker with `status`/`activity` derived from
+      whatever hook events exist for it — none, since it shipped Tier 3
+      (perpetually `"idle"`, expected, unchanged behavior).
+- [x] `CONDUCTOR_PERSONA` test (`persona_mentions_antigravity_is_unmonitored`)
+      passes, asserting the Tier-3 wording.
+- [x] Shipped Tier 3: no `fleet_result`/`fleet_note`/`Mission` record is ever
+      expected or required from an Antigravity worker in any other phase's tests
+      (none reference `AgentId::Antigravity` as a Mission/Result author anywhere).
 
 ---
 
-## Phase 4G — SPEC-A Tier 2: Gemini structured participant (LAST adapter)
+## Phase 4G — SPEC-A Tier 2: Gemini structured participant (LAST adapter) — 🚫 BLOCKED (2026-07-05)
+
+**Hard gate failed: `gemini` is not installed on this dev machine** (`where
+gemini`/`command -v gemini` both empty). Per the design's own explicit
+instruction for this outcome: fail closed, do not ship a broken adapter.
+`GeminiAdapter::build_invocation` is untouched (still the constant `"gemini ||
+gemini"`); a code comment above it records the blocked status and what a human
+needs to do to unblock it (install a working `gemini`, re-run the task 3a
+spike, then implement design doc §2.6 for real). `agy` (Phase 4, Tier 3)
+covers the Google-model routing slot in the interim. Added one forward-looking
+regression test (`gemini_phase_4g_blocked_manual_invocation_never_contains_skip_trust`)
+so that whenever this phase does get unblocked, task 10's security guard has
+day-one coverage instead of being an afterthought.
 
 > **Resequenced to last (owner decision, 2026-07-05, design §7.0/§7.1).** The
 > Gemini spec is **unchanged** — it is only moved here from Phase 3. Standalone

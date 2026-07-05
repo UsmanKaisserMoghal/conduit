@@ -181,6 +181,17 @@ impl ProviderAdapter for GeminiAdapter {
     fn install_command(&self) -> Option<String> {
         Some("npm install -g @google/gemini-cli".into())
     }
+    // SPEC-A Tier 2, Phase 4G — **BLOCKED, per the design's own fail-closed rule
+    // (2026-07-05): the `gemini` binary is not found on this dev machine (`command -v
+    // gemini` / `where gemini` both empty).** Standalone Gemini CLI is reported EOL
+    // (retired 2026-06-18) with `agy`/Antigravity as its successor (Phase 4); this dev
+    // box has neither confirmed working, so the design's explicit instruction applies:
+    // "gemini is EOL / won't launch -> fail closed: do not ship a broken adapter. Leave
+    // GeminiAdapter::build_invocation at the constant, mark blocked." `agy` (Phase 4)
+    // covers the Google-model routing slot in the interim. Do NOT implement the
+    // `--skip-trust --prompt-interactive` rewrite (design doc §2.6) against this
+    // unconfirmed binary -- a human with a working `gemini` install must run the Phase
+    // 3/task-3a spike first and record the outcome here before this changes.
     fn build_invocation(
         &self,
         _session_id: &str,
@@ -481,6 +492,16 @@ impl ProviderAdapter for AntigravityAdapter {
     // launch like Gemini/OpenCode, no caller-pinned resume. Hooks and MCP are left to the
     // trait defaults (None) until `agy`'s integration surface is verified, so its sessions
     // run as plain terminals for now.
+    //
+    // SPEC-A Tier 3, §7.1 reconciliation spike: **NOT run — `agy` is not installed on this
+    // dev machine (2026-07-05).** The design's own branching for this exact case ("neither
+    // confirmed") says ship exactly the Tier-3/silent behavior below, no wasted work — so
+    // that's what this is. Do NOT "helpfully" wire a flag here on the strength of the
+    // unverified third-party claim that `agy` plugins live at
+    // `~/.gemini/antigravity-cli/<name>/hooks.json` (design doc §1.3) — a human installing
+    // `agy` and running `agy plugin import gemini` to actually inspect that directory is
+    // the tracked, non-blocking follow-up spike; only promote this adapter to Tier 2/1 once
+    // that's been done for real, per the branch it lands on.
     fn build_invocation(
         &self,
         _session_id: &str,
@@ -951,6 +972,18 @@ mod tests {
     }
 
     #[test]
+    fn gemini_phase_4g_blocked_manual_invocation_never_contains_skip_trust() {
+        // Phase 4G is blocked (gemini not installed on this dev machine) -- build_invocation
+        // is untouched. This is a forward-looking regression guard: whenever a future
+        // change DOES implement the --skip-trust rewrite, a manual (no initial_prompt)
+        // invocation must still never carry it (design doc §2.6's security-relevant
+        // constraint -- --skip-trust must never apply outside a Conduit-provisioned
+        // worktree).
+        let cmd = GeminiAdapter.build_invocation("sid", None, "", None);
+        assert!(!cmd.contains("--skip-trust"), "{cmd}");
+    }
+
+    #[test]
     fn opencode_metadata_and_plugin_profile() {
         assert_eq!(OpenCodeAdapter.id(), AgentId::OpenCode);
         assert_eq!(OpenCodeAdapter.binary(), "opencode");
@@ -976,6 +1009,25 @@ mod tests {
         assert!(ClaudeAdapter.plugin_profile().is_none());
         assert!(CodexAdapter.plugin_profile().is_none());
         assert!(GeminiAdapter.plugin_profile().is_none());
+    }
+
+    #[test]
+    fn agent_id_string_values_round_trip_for_fleet_spawn() {
+        // fleet_spawn's `agent` argument (fleet_mcp.rs) is resolved via
+        // `serde_json::from_value::<AgentId>(json!(agent_str))` -- this is the exact
+        // mechanism that turns e.g. "antigravity" into `AgentId::Antigravity` (Phase 4:
+        // "no code change needed [beyond the generic parsing Phase 2 already added], just
+        // a test proving it").
+        for (s, expected) in [
+            ("claude", AgentId::Claude),
+            ("codex", AgentId::Codex),
+            ("gemini", AgentId::Gemini),
+            ("opencode", AgentId::OpenCode),
+            ("antigravity", AgentId::Antigravity),
+        ] {
+            let parsed: AgentId = serde_json::from_value(serde_json::json!(s)).unwrap();
+            assert_eq!(parsed, expected, "agent string {s:?}");
+        }
     }
 
     #[test]
