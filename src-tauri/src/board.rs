@@ -143,6 +143,28 @@ impl BoardState {
             })
             .unwrap_or_default()
     }
+
+    /// Note records on one channel within one project, oldest first, optionally only
+    /// those strictly after `since` (a record id). Backs `fleet_inbox` (SPEC-F). NOT
+    /// trust-filtered, same rule as `query` -- the caller applies `can_read`.
+    pub fn query_notes(
+        &self,
+        project_id: &str,
+        channel: &str,
+        since: Option<&str>,
+    ) -> Vec<BoardRecord> {
+        let mut notes: Vec<BoardRecord> = self
+            .query(project_id, Some(BoardKind::Note))
+            .into_iter()
+            .filter(|r| r.payload.get("channel").and_then(|c| c.as_str()) == Some(channel))
+            .collect();
+        if let Some(since_id) = since {
+            if let Some(pos) = notes.iter().position(|r| r.id == since_id) {
+                notes = notes.split_off(pos + 1);
+            }
+        }
+        notes
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +242,30 @@ mod tests {
             all[RING_CAPACITY - 1].payload["text"],
             format!("note {}", RING_CAPACITY + 9)
         );
+    }
+
+    #[test]
+    fn query_notes_filters_by_channel() {
+        let board = BoardState::default();
+        board.append(BoardRecord::note("w1", "proj-a", "general", "hi"));
+        board.append(BoardRecord::note("w2", "proj-a", "eng", "yo"));
+        let general = board.query_notes("proj-a", "general", None);
+        assert_eq!(general.len(), 1);
+        assert_eq!(general[0].author_session, "w1");
+    }
+
+    #[test]
+    fn query_notes_since_excludes_up_to_and_including_the_given_id() {
+        let board = BoardState::default();
+        board.append(BoardRecord::note("w1", "proj-a", "general", "first"));
+        let mid_id = board.query_notes("proj-a", "general", None)[0].id.clone();
+        board.append(BoardRecord::note("w1", "proj-a", "general", "second"));
+        board.append(BoardRecord::note("w1", "proj-a", "general", "third"));
+
+        let after_mid = board.query_notes("proj-a", "general", Some(&mid_id));
+        assert_eq!(after_mid.len(), 2);
+        assert_eq!(after_mid[0].payload["text"], "second");
+        assert_eq!(after_mid[1].payload["text"], "third");
     }
 
     #[test]

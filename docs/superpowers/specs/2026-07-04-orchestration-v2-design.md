@@ -292,3 +292,7 @@ Per-spec problem/approach/files/tests are in the plan doc.
 7. Lean deps: `curl` shell-out, no `reqwest`/`tokio` for a few GETs.
 8. The usage meter never conflates window-% with tokens with dollars, and never
    hard-gates on an unattributable signal.
+9. A Tier-2/3 adapter's absence of a structured result/mailbox channel must be
+   stated to the orchestrator (persona + capability card), never silently
+   implied to work the same as Tier 1 — added by the scope-expansion design's
+   §5; see `2026-07-05-orchestration-v2-scope-expansion-design.md`.

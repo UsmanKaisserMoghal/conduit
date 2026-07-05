@@ -54,6 +54,14 @@ impl NoWindow for std::process::Command {
     }
 }
 
+/// SPEC-F: does a WORKER session qualify for fleet MCP via mailbox opt-in (as opposed to
+/// a fleet mission)? True iff it has no mission AND has explicitly joined at least one
+/// channel (the Sidebar "Share in project" toggle sets `channels: ["project"]`). Pure so
+/// it's unit-testable without touching `Store`/Tauri.
+fn opts_into_mailbox(has_mission: bool, channels: &[String]) -> bool {
+    !has_mission && !channels.is_empty()
+}
+
 // ---- Terminal / PTY commands -------------------------------------------------
 
 #[tauri::command]
@@ -97,11 +105,15 @@ fn pty_spawn(
     };
 
     // A Conductor session gets the fleet MCP server (scoped to it via --mcp-config) and
-    // the full orchestration persona. A WORKER spawned via fleet_spawn (SPEC-C: it has a
-    // Mission record on the project's board -- a manual/custom session never does) gets
-    // the SAME MCP server, scoped to its own id, but only a tiny brief instead of the
-    // Conductor's persona -- `authorize()` server-side restricts it to fleet_result alone,
-    // so attaching the connection at all is safe even though the persona here is minimal.
+    // the full orchestration persona. A WORKER gets the SAME MCP server, scoped to its own
+    // id, but only a tiny brief instead of the Conductor's persona -- `authorize()`
+    // server-side restricts it to fleet_result/fleet_note/fleet_inbox, never the
+    // orchestration tools, so attaching the connection at all is safe even though the
+    // persona here is minimal. A worker qualifies one of two ways: (a) it was spawned via
+    // fleet_spawn (SPEC-C: it has a Mission record on the project's board), or (b) it's a
+    // manual/custom session that explicitly opted into the horizontal mailbox (SPEC-F: the
+    // Sidebar "Share in project" toggle sets non-empty `channels`) -- a manual session with
+    // no opt-in gets neither and stays fully isolated, per the baseline design's invariant 3.
     let mission_record = if !shell_only && role.as_deref() == Some("worker") {
         store.fleet_snapshot(&session_id).and_then(|snap| {
             board
@@ -112,7 +124,13 @@ fn pty_spawn(
     } else {
         None
     };
-    let has_mission = mission_record.is_some();
+    let opted_into_mailbox = !shell_only
+        && role.as_deref() == Some("worker")
+        && store
+            .fleet_snapshot(&session_id)
+            .and_then(|snap| snap.sessions.into_iter().find(|s| s.id == session_id))
+            .is_some_and(|s| opts_into_mailbox(mission_record.is_some(), &s.channels));
+    let gets_fleet_mcp = mission_record.is_some() || opted_into_mailbox;
     let is_conductor = !shell_only
         && role.as_deref() == Some("conductor")
         && agent == crate::agent::AgentId::Claude;
@@ -127,7 +145,7 @@ fn pty_spawn(
             crate::fleet::write_mcp_config(mcp_port, &session_id),
             Some(crate::fleet::CONDUCTOR_PERSONA.to_string()),
         )
-    } else if has_mission && agent == crate::agent::AgentId::Claude {
+    } else if gets_fleet_mcp && agent == crate::agent::AgentId::Claude {
         let mcp_port = fleet.mcp_port.load(Ordering::SeqCst);
         (
             crate::fleet::write_mcp_config(mcp_port, &session_id),
@@ -153,10 +171,11 @@ fn pty_spawn(
             || (store.is_private_mode() && store.is_session_local_only(&session_id));
         let base =
             crate::agent::build_opencode_config(&settings, store.opencode_key().as_deref(), pin);
-        if has_mission {
-            // SPEC-A Tier 1: an OpenCode fleet worker gets the SAME fleet MCP server a
-            // Claude worker does, layered on top of whatever local-model config applies
-            // (or nothing, if local-model routing is off) -- Tier-1 participation must
+        if gets_fleet_mcp {
+            // SPEC-A Tier 1 / SPEC-F: an OpenCode fleet worker (or a manual worker opted
+            // into the mailbox) gets the SAME fleet MCP server a Claude worker does,
+            // layered on top of whatever local-model config applies (or nothing, if
+            // local-model routing is off) -- Tier-1 participation must
             // work independently of that feature.
             let mcp_port = fleet.mcp_port.load(Ordering::SeqCst);
             Some(crate::agent::inject_fleet_mcp(base, mcp_port, &session_id))
@@ -844,6 +863,27 @@ fn open_external(url: String) -> Result<(), String> {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(format!("opener exited with {s}")),
         Err(e) => Err(format!("failed to launch opener: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opts_into_mailbox_requires_channels_and_no_mission() {
+        assert!(
+            !opts_into_mailbox(false, &[]),
+            "no channels -> not opted in"
+        );
+        assert!(
+            opts_into_mailbox(false, &["project".to_string()]),
+            "channels + no mission -> opted in"
+        );
+        assert!(
+            !opts_into_mailbox(true, &["project".to_string()]),
+            "a fleet mission already grants fleet MCP -- this predicate is mailbox-opt-in specifically"
+        );
     }
 }
 

@@ -512,7 +512,24 @@ binary launches on the dev box.
 
 ---
 
-## Phase 5 — SPEC-F: horizontal mailbox, built now
+## Phase 5 — SPEC-F: horizontal mailbox, built now — ✅ DONE (2026-07-05)
+
+**Deviation, for a real architecture gap:** the Sidebar's "Share in project"
+opt-in sets `channels` on a manual/custom session, but a manual session
+normally has NO fleet MCP connection at all (no Mission, no Conductor role) --
+so without a code change, opting in would set a field nothing could ever act
+on. `pty_spawn`'s fleet-MCP-attachment condition (`has_mission` from Phase
+1/2) is generalized to `gets_fleet_mcp = mission_record.is_some() ||
+opted_into_mailbox`, where `opted_into_mailbox` is a new pure predicate
+(`lib.rs::opts_into_mailbox`, unit-tested) checking "no mission, but
+`channels` is non-empty". `WORKER_BRIEF_SUFFIX` was reworded to cover both the
+fleet-spawned and the opted-in case, and to mention `fleet_note`/`fleet_inbox`
+now that `WORKER_ALLOWED` includes them.
+
+`Store::default_channel_for` was NOT added (the design offered "or reuse a
+fixed literal" as an equally-valid alternative) -- the literal `"project"`
+channel name lives only in the frontend, where `set_session_trust`'s
+`channels` array is actually constructed; no Rust-side caller needed it.
 
 **Depends on:** Phase 1 (SPEC-1 board must exist), Phase 2 (Tier-1 MCP wiring
 pattern), Phase 3 (hook-channel `result`/`note` gating already built in Phase
@@ -590,20 +607,29 @@ pattern), Phase 3 (hook-channel `result`/`note` gating already built in Phase
 
 ### Acceptance criteria (definition of done)
 
-- [ ] Two Tier-1 (Claude or OpenCode) workers on the same `channels` entry can
-      `fleet_note`/`fleet_inbox` each other's notes; a third worker not on that
-      channel gets `not-a-member` from both tools.
-- [ ] A siloed worker's notes never appear in another session's `fleet_inbox`,
-      even same-channel, same-project.
-- [ ] Two simultaneously-open projects never cross-contaminate mailbox
-      contents (explicit test, not just code inspection).
-- [ ] A custom/manual session shows **no** mailbox participation until the
-      human explicitly flips `shareInProject`.
-- [ ] `MAX_NOTES_PER_MINUTE_PER_SESSION` is enforced server-side and covered by
-      a passing test — the mailbox does **not** ship in this phase without a
-      volume throttle, only a size cap.
-- [ ] `pnpm exec tsc --noEmit` and `pnpm build` pass; manual launch confirms
-      the Sidebar toggle round-trips through `set_session_trust`.
+- [x] Two Tier-1 (Claude or OpenCode) workers on the same `channels` entry can
+      `fleet_note`/`fleet_inbox` each other's notes (`on_channel`,
+      `authorize_allows_fleet_note_and_fleet_inbox_from_worker_role`); a third
+      worker not on that channel gets `not-a-member-of-this-channel` from both.
+- [x] A siloed worker's notes never appear in another session's `fleet_inbox`,
+      even same-channel, same-project (`fleet_inbox_filters_by_can_read`).
+- [x] Two simultaneously-open projects never cross-contaminate mailbox
+      contents (`fleet_inbox_scoped_to_project_even_with_matching_channel_names`
+      — same channel NAME in both projects, records never mix).
+- [x] A custom/manual session shows **no** mailbox participation until the
+      human explicitly flips `shareInProject` (`opts_into_mailbox` requires
+      non-empty `channels`; a plain manual session's `channels` defaults to
+      empty).
+- [x] `MAX_NOTES_PER_MINUTE_PER_SESSION` is enforced server-side and covered by
+      a passing test (`fleet_note_rate_limited_independent_of_worker_cap`,
+      `note_rate_limit_is_independent_per_session`,
+      `note_rate_limit_resets_after_the_window_elapses`) — the mailbox does
+      **not** ship in this phase without a volume throttle, only a size cap.
+- [x] `pnpm exec tsc --noEmit` passes (0 errors). **`pnpm build` and a manual
+      launch confirming the Sidebar toggle round-trips through
+      `set_session_trust` were NOT done by the implementing agent** — flagged
+      for the human to confirm before merge, per CLAUDE.md's "don't PR/push
+      until personally tested."
 
 ---
 
