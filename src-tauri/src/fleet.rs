@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicU16;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -90,9 +90,21 @@ You are the Conductor for this project in Conduit. You orchestrate a fleet of wo
 Claude sessions through MCP tools, and you talk to the human in plain language.
 
 Tools: fleet_list (see every session's status/todos/branch), fleet_peek(id) (read a \
-worker's recent output when you need detail), fleet_spawn(task, name?) (create a NEW \
-worktree-isolated worker on its own branch and start it on `task`), fleet_send(id, text) \
-(type into a worker), fleet_stop(id) (stop a worker — the human is asked to confirm).
+worker's recent output when you need detail -- a rare fallback now that fleet_result \
+exists), fleet_spawn(task, name?, objective?, outputShape?, boundaries?) (create a NEW \
+worktree-isolated worker on its own branch and start it on `task` -- add objective/\
+outputShape/boundaries for a real mission brief, not just free text), fleet_send(id, text) \
+(type into a worker), fleet_stop(id) (stop a worker — the human is asked to confirm), \
+fleet_results() (read the structured outcomes workers have reported via fleet_result).
+
+The brief+result contract: give every worker a real mission (objective/outputShape/\
+boundaries), not just a `task` string. Every worker you spawn can call fleet_result once, \
+right before it finishes, to hand back a structured {status, summary, artifactPaths, \
+tokens} outcome -- this is the source of truth for \"is this worker done, and did it work\", \
+not a fleet_peek scrape. A missing fleet_results() entry means the worker hasn't reported \
+yet, not that it failed; tokens/confidence in a result are self-reported by the worker, \
+never treat them as ground truth. You will be nudged automatically when a worker stops or \
+needs input, so you do not need to poll fleet_list on a timer.
 
 Rules:
 - Every worker you spawn is isolated in its own git worktree and branch; never assume two \
@@ -105,6 +117,16 @@ data locally; fleet_peek on them returns access-denied BY DESIGN and their outpu
 shared with you. Route sensitive work to them, then rely on the human or an explicitly shared \
 finding for any result — never try to read their raw output.
 - You run in the project root and should not edit code yourself — delegate to workers.";
+
+/// Appended (via `--append-system-prompt`) to a Claude WORKER spawned via `fleet_spawn` --
+/// NOT the full `CONDUCTOR_PERSONA` (a worker doesn't orchestrate). Just enough for a
+/// Tier-1 worker to know the one fleet tool it's authorized to call; `authorize()`
+/// enforces the restriction server-side regardless of what this text says.
+pub const WORKER_BRIEF_SUFFIX: &str = "\
+You were spawned by this project's Conductor as a fleet worker. You have ONE fleet MCP \
+tool available: fleet_result(status, summary, artifactPaths?, tokens?) -- call it once, \
+right before you finish, to report your structured outcome (status is \"success\", \
+\"failure\", or \"partial\"). You cannot spawn, command, or observe other sessions.";
 
 /// The `--mcp-config` JSON pointing the Conductor at the in-app fleet MCP server.
 /// The `conductor` query param scopes every tool call to this session's project.
@@ -143,6 +165,43 @@ pub fn under_cap(current: usize) -> bool {
     current < MAX_WORKERS
 }
 
+/// SPEC-D: minimum gap between consecutive wake injections for the same Conductor, so a
+/// rapid worker stop/start storm (many workers finishing near-simultaneously) collapses
+/// into one wake instead of flooding the Conductor's terminal.
+const WAKE_DEBOUNCE: Duration = Duration::from_millis(2000);
+
+/// SPEC-D: the raw hook events that should attempt to wake the project's Conductor --
+/// a worker finishing (`stop`) or needing attention (`notification`, mapped to the
+/// `needsInput` status by `apply_event`).
+pub fn is_wake_event(event: &str) -> bool {
+    matches!(event, "stop" | "notification")
+}
+
+/// SPEC-D: true if a Conductor at this status may safely receive an injected wake nudge
+/// -- i.e. it is not mid-turn. Desktop keystroke/focus state ("is a human about to type")
+/// isn't observable from the Rust backend, so "no human input pending" is approximated as
+/// "not actively running" -- the one deterministic signal available here.
+pub fn conductor_wakeable(conductor_status: &str) -> bool {
+    conductor_status != "running"
+}
+
+/// SPEC-D: resolve which Conductor session (if any) should be woken when
+/// `worker_session_id` reports a wake-eligible event -- the same-project Conductor,
+/// excluding the case where the event's own subject IS the Conductor (no self-wake). A
+/// worker in a different project never surfaces here at all: the caller resolves
+/// `snapshot` via `Store::fleet_snapshot(worker_session_id)`, which only ever returns
+/// that worker's own project.
+pub fn resolve_wake_target<'a>(
+    snapshot: &'a crate::store::FleetSnapshot,
+    worker_session_id: &str,
+) -> Option<&'a crate::store::Session> {
+    let conductor = snapshot
+        .sessions
+        .iter()
+        .find(|s| s.role == crate::store::SessionRole::Conductor)?;
+    (conductor.id != worker_session_id).then_some(conductor)
+}
+
 /// Shared fleet runtime state: MCP server port, per-session status, and the
 /// pending stop-confirmation channels (request id -> reply sender).
 #[derive(Default)]
@@ -150,6 +209,8 @@ pub struct FleetState {
     pub mcp_port: AtomicU16,
     pub status: Mutex<HashMap<String, FleetStatus>>,
     pub pending_confirms: Mutex<HashMap<String, Sender<bool>>>,
+    /// SPEC-D debounce: last time each Conductor (by session id) was actually woken.
+    last_wake: Mutex<HashMap<String, Instant>>,
 }
 
 impl FleetState {
@@ -166,6 +227,28 @@ impl FleetState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// SPEC-D: whether enough time has passed since `conductor_id` was last woken.
+    /// Records the attempt regardless of outcome, so a dense burst of stop events
+    /// collapses to one real wake per debounce window rather than one per event.
+    pub fn should_wake_now(&self, conductor_id: &str) -> bool {
+        self.should_wake_now_with(conductor_id, WAKE_DEBOUNCE)
+    }
+
+    /// `should_wake_now` parameterized on the debounce window, so tests can use a tiny
+    /// window instead of sleeping for the real (multi-second) production value.
+    fn should_wake_now_with(&self, conductor_id: &str, debounce: Duration) -> bool {
+        let mut last = self.last_wake.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let ready = last
+            .get(conductor_id)
+            .map(|t| now.duration_since(*t) >= debounce)
+            .unwrap_or(true);
+        if ready {
+            last.insert(conductor_id.to_string(), now);
+        }
+        ready
     }
 }
 
@@ -298,5 +381,105 @@ mod tests {
     fn at_cap_blocks_spawn() {
         assert!(!under_cap(MAX_WORKERS));
         assert!(under_cap(MAX_WORKERS - 1));
+    }
+
+    // ---- SPEC-D: reactive fleet ----
+
+    fn mk_session(id: &str, role: crate::store::SessionRole) -> crate::store::Session {
+        crate::store::Session {
+            id: id.into(),
+            name: id.into(),
+            role,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn is_wake_event_matches_stop_and_notification_only() {
+        assert!(is_wake_event("stop"));
+        assert!(is_wake_event("notification"));
+        assert!(!is_wake_event("prompt"));
+        assert!(!is_wake_event("pretool"));
+        assert!(!is_wake_event("sessionend"));
+    }
+
+    #[test]
+    fn conductor_wakeable_suppressed_only_while_running() {
+        assert!(!conductor_wakeable("running"));
+        assert!(conductor_wakeable("idle"));
+        assert!(conductor_wakeable("done"));
+        assert!(conductor_wakeable("needsInput"));
+    }
+
+    #[test]
+    fn resolve_wake_target_finds_the_same_project_conductor() {
+        use crate::store::{FleetSnapshot, SessionRole};
+        let snap = FleetSnapshot {
+            project_id: "p1".into(),
+            project_path: "/repo".into(),
+            sessions: vec![
+                mk_session("cond", SessionRole::Conductor),
+                mk_session("w1", SessionRole::Worker),
+            ],
+        };
+        let target = resolve_wake_target(&snap, "w1").expect("conductor found");
+        assert_eq!(target.id, "cond");
+    }
+
+    #[test]
+    fn resolve_wake_target_never_self_wakes_the_conductor() {
+        use crate::store::{FleetSnapshot, SessionRole};
+        let snap = FleetSnapshot {
+            project_id: "p1".into(),
+            project_path: "/repo".into(),
+            sessions: vec![mk_session("cond", SessionRole::Conductor)],
+        };
+        // The event's own subject IS the conductor -- must not "wake itself".
+        assert!(resolve_wake_target(&snap, "cond").is_none());
+    }
+
+    #[test]
+    fn resolve_wake_target_a_foreign_project_worker_never_surfaces() {
+        use crate::store::{FleetSnapshot, SessionRole};
+        // Project B's snapshot has no knowledge of project A's conductor at all -- the
+        // cross-project guarantee is structural (fleet_snapshot is always resolved from
+        // the worker's OWN project), so a worker never even has a foreign conductor to
+        // resolve against.
+        let snap_b = FleetSnapshot {
+            project_id: "proj-b".into(),
+            project_path: "/repo-b".into(),
+            sessions: vec![mk_session("w-b", SessionRole::Worker)],
+        };
+        assert!(resolve_wake_target(&snap_b, "w-b").is_none());
+    }
+
+    #[test]
+    fn debounce_collapses_a_rapid_stop_start_storm() {
+        let fleet = FleetState::default();
+        let tiny = Duration::from_millis(5);
+        assert!(
+            fleet.should_wake_now_with("cond", tiny),
+            "first wake in the window should be allowed"
+        );
+        assert!(
+            !fleet.should_wake_now_with("cond", tiny),
+            "an immediate second wake must collapse into the first"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            fleet.should_wake_now_with("cond", tiny),
+            "a wake after the debounce window elapses must be allowed again"
+        );
+    }
+
+    #[test]
+    fn debounce_is_independent_per_conductor() {
+        let fleet = FleetState::default();
+        let tiny = Duration::from_millis(500);
+        assert!(fleet.should_wake_now_with("cond-a", tiny));
+        assert!(
+            fleet.should_wake_now_with("cond-b", tiny),
+            "a different project's conductor must not share the debounce window"
+        );
     }
 }

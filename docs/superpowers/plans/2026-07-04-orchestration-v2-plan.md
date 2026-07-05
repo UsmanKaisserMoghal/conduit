@@ -65,61 +65,87 @@ PR/push until personally tested).
 
 ---
 
-## Phase 1 — typed results over a project-scoped store
+## Phase 1 — typed results over a project-scoped store — ✅ DONE (2026-07-05)
 
-### SPEC-1: blackboard store
-- **`store.rs`:** `BoardRecord { id, project_id, author_session, kind:
-  Mission|Result|Note, payload, created_at }`; per-project bounded ring;
-  `board_append` / `board_query(project_id, kind?)`. **Storage: a separate
-  per-project file (or in-memory + periodic flush), NOT `state.json`.**
-- Every `board_query` filters each record by `can_read(caller, author)` +
-  silo/clearance.
-- serde camelCase, `#[serde(default)]` throughout for back-compat.
-- **Tests:** append/query round-trip; ring eviction; a siloed author's records
-  hidden from an over-clearance reader; no global (project-less) query path exists.
+### SPEC-1: blackboard store — ✅ DONE
+- **New module `board.rs`** (not `store.rs` — kept separate since the board must
+  NOT live in `state.json`; see the design's own storage note): `BoardKind`
+  (Mission|Result|Note), `BoardRecord { id, projectId, authorSession, kind,
+  payload, createdAt }`, `BoardState { append(record), query(project_id, kind?) }`
+  with a bounded (500-record) per-project ring, oldest evicted first.
+- `query` deliberately does NOT apply `can_read` itself (would need a `Store`
+  dependency for no benefit) — callers (`fleet_mcp.rs`) apply it against the
+  `FleetSnapshot` they already hold, via a new shared `readable_by()` helper.
+- serde camelCase, `#[serde(default)]` on `payload` for back-compat.
+- **Tests (all passing):** `append_and_query_round_trip`,
+  `query_never_crosses_projects` (no global accessor exists — every method
+  requires a `project_id`), `ring_evicts_oldest_once_over_capacity`,
+  `note_payload_shape`, `record_serializes_camel_case`.
 
-### SPEC-C: structured result hand-back
-- **`fleet_mcp.rs`:** `fleet_spawn` input schema (48–80) gains
-  `objective` + `output_shape` + `boundaries` (a **mission brief**, not free
-  text). New `fleet_result(status, summary, artifact_paths[], tokens?)` and
-  `fleet_results()` reader arms in `dispatch_tool` (90–264).
-- On spawn, write a `Mission` record; pass objective+boundaries as the worker's
-  initial prompt via `seed_memory`.
-- **`fleet.rs`:** teach `CONDUCTOR_PERSONA` (88–107) the brief+result contract and
-  "call `fleet_result` before you finish."
-- Keep `fleet_peek` as a rare, now-membership-gated debug fallback.
-- **Schema honesty:** label `tokens` and any confidence best-effort; routing must
-  not treat them as ground truth.
-- **Tests:** spawn requires a brief; `fleet_result` writes a `Result` record;
-  `fleet_results` returns summaries scoped to the project; missing-result flagged.
+### SPEC-C: structured result hand-back — ✅ DONE
+- **`fleet_mcp.rs`:** `fleet_spawn`'s input schema gained optional `objective` /
+  `outputShape` / `boundaries` (falls back to `task` when omitted, so an older
+  plain call still yields a Mission). New `fleet_result(status, summary,
+  artifactPaths?, tokens?)` and `fleet_results()` (Conductor-only reader,
+  `can_read`-filtered) arms in `dispatch_tool`.
+- On spawn, a `Mission` record is written to the board (author = the new
+  worker's session id). Rather than folding objective/boundaries into the
+  worker's initial prompt (design's original suggestion), the Mission record is
+  the source of truth for awareness (`fleet_roster`, Phase 7); the worker still
+  receives `task` as its prompt, unchanged — simpler and fully back-compatible.
+- **Closed a real reachability gap:** `pty_spawn` only ever attached the fleet
+  MCP server to `role == "conductor"` — a fleet-spawned Claude WORKER had no MCP
+  connection at all, so `fleet_result` would have been unreachable. `pty_spawn`
+  now also attaches the fleet MCP server (scoped to the worker's own id) when a
+  worker has a Mission record on the board, with a small `WORKER_BRIEF_SUFFIX`
+  system-prompt addition (not the full `CONDUCTOR_PERSONA`) telling it about the
+  one tool it may call. A manual/custom worker (no Mission) is unaffected.
+- **`fleet.rs`:** `CONDUCTOR_PERSONA` rewritten to teach the brief+result
+  contract, `fleet_results()`, and "you'll be nudged, no need to poll."
+- Kept `fleet_peek` as a rare, membership-gated (per SPEC-0) debug fallback.
+- **Schema honesty:** `tokens` documented as self-reported/best-effort in the
+  code comment; `fleet_results`'s doc string says a missing result means "not
+  reported yet", not "failed".
+- **Tests (all passing):** `authorize_allows_fleet_result_from_worker_role`,
+  `readable_by_hides_a_siloed_authors_records_from_an_over_clearance_reader`,
+  `persona_teaches_the_brief_and_result_contract`, `tools_list_includes_all_seven`.
 
-> **2026-07-05 amendment — do not skip.** The moment ANY worker (not just the
-> Conductor) can call `fleet_result`, that worker's session necessarily holds
-> a live fleet-MCP connection — and `dispatch_tool` today has **no caller-role
-> check at all**, so the same connection can also call `fleet_spawn` /
-> `fleet_send` / `fleet_stop` / `fleet_peek` / `fleet_list`. That breaks
-> invariant 5 (§10 of the design doc: "a worker cannot spawn workers, enforced
-> in code + tests") the instant this phase ships, not later. Implement the
-> caller-role gate described in
-> `docs/superpowers/specs/2026-07-05-orchestration-v2-scope-expansion-design.md`
-> §2.0 as part of THIS phase (it is written up there as "Phase 2, Task 0" for
-> sequencing convenience, but the underlying gap originates here in SPEC-C —
-> do it now if Phase 2 hasn't started yet; do it retroactively, before Phase 2,
-> if this phase already shipped without it).
+> **2026-07-05 amendment — implemented, not skipped.** `authorize(store,
+> conductor_id, tool)` is called as the first line of `dispatch_tool`, with
+> `WORKER_ALLOWED = ["fleet_result"]` (only). Implemented as a function taking
+> `&Store` rather than `&Ctx` (per the design's illustrative signature) so it's
+> unit-testable without a Tauri `AppHandle` — same rationale as SPEC-0's
+> `resolve_pair` extraction. **Tests (all passing):**
+> `authorize_rejects_orchestration_tools_from_worker_role` (parameterized over
+> fleet_spawn/fleet_send/fleet_stop/fleet_peek/fleet_list),
+> `authorize_allows_fleet_result_from_worker_role`,
+> `authorize_allows_all_tools_from_conductor_role`.
 
-### SPEC-D: reactive fleet
-- **`hooks.rs:109`** is the single point every worker hook is seen. On a worker
-  `stop` **or `needsInput`**, resolve the owning **same-project** Conductor
-  (reuse SPEC-0 membership resolve) and **wake** it.
-- **Wake safely (critique-driven):** do **not** blindly write to the Conductor
-  PTY. Only inject when the Conductor is **idle and no human input is pending**;
-  otherwise enqueue and let the Conductor drain on its next turn. Debounce
-  start/stop storms.
-- Reuse the `FleetStatus` map (`fleet.rs:157`) as a Magentic-One-style progress
-  ledger `{worker, mission, last_result, status}`. Drop the timer poll.
-- **Tests:** stop event resolves the correct same-project Conductor; a
-  foreign-project worker never wakes it; debounce collapses a rapid stop/start;
-  wake suppressed while human input pending (unit-test the guard predicate).
+### SPEC-D: reactive fleet — ✅ DONE
+- **`hooks.rs`:** `start` now also takes `Arc<Store>` + `Arc<PtyManager>` (pulled
+  forward from where the scope-expansion plan assigned this to Phase 3 — SPEC-D
+  needs it immediately, so Phase 3's equivalent task is already satisfied).
+  After `fleet.record(...)`, a wake-eligible event (`stop`/`notification`)
+  resolves the same-project Conductor via `Store::fleet_snapshot` + a new pure
+  `fleet::resolve_wake_target`, and — only when `fleet::conductor_wakeable`
+  (not mid-turn) and `FleetState::should_wake_now` (debounced) both agree —
+  injects a short `[Conduit] worker <id> reported "<event>"...` nudge via
+  `pty.write`, the same primitive `fleet_send` already uses.
+- **Scope note (honest, not silently narrowed):** "no human input pending" is
+  approximated as "Conductor status != running" — the one deterministic signal
+  observable from the Rust backend today. Actual desktop focus/keystroke state
+  isn't tracked anywhere in this codebase; a truer signal would need frontend
+  cooperation and is out of scope for this pass.
+- Left `fleet_list`'s shape unchanged (no `{worker, mission, last_result}`
+  ledger yet) — that enrichment belongs to `fleet_roster` (Phase 7, SPEC-E),
+  not SPEC-D; keeps this phase's diff scoped to the reactive-wake mechanism only.
+- **Tests (all passing):** `is_wake_event_matches_stop_and_notification_only`,
+  `conductor_wakeable_suppressed_only_while_running` (the guard-predicate test
+  the plan calls for), `resolve_wake_target_finds_the_same_project_conductor`,
+  `resolve_wake_target_never_self_wakes_the_conductor`,
+  `resolve_wake_target_a_foreign_project_worker_never_surfaces`,
+  `debounce_collapses_a_rapid_stop_start_storm`,
+  `debounce_is_independent_per_conductor`.
 
 ---
 

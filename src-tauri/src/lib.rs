@@ -5,6 +5,7 @@
 //! and exposes them to the React frontend as Tauri commands.
 
 mod agent;
+mod board;
 mod bridge;
 mod broker;
 mod claude_status;
@@ -70,6 +71,7 @@ fn pty_spawn(
     pty: State<Arc<PtyManager>>,
     hook_state: State<Arc<HookState>>,
     fleet: State<Arc<crate::fleet::FleetState>>,
+    board: State<Arc<crate::board::BoardState>>,
     store: State<Arc<Store>>,
 ) -> Result<(), String> {
     let port = hook_state.port.load(Ordering::SeqCst);
@@ -94,13 +96,34 @@ fn pty_spawn(
         })
     };
 
-    // A Conductor session gets the fleet MCP server (scoped to it via --mcp-config)
-    // and the orchestration persona; workers get neither.
+    // A Conductor session gets the fleet MCP server (scoped to it via --mcp-config) and
+    // the full orchestration persona. A WORKER spawned via fleet_spawn (SPEC-C: it has a
+    // Mission record on the project's board -- a manual/custom session never does) gets
+    // the SAME MCP server, scoped to its own id, but only a tiny brief instead of the
+    // Conductor's persona -- `authorize()` server-side restricts it to fleet_result alone,
+    // so attaching the connection at all is safe even though the persona here is minimal.
+    let has_mission = !shell_only
+        && role.as_deref() == Some("worker")
+        && store
+            .fleet_snapshot(&session_id)
+            .map(|snap| {
+                board
+                    .query(&snap.project_id, Some(crate::board::BoardKind::Mission))
+                    .iter()
+                    .any(|m| m.author_session == session_id)
+            })
+            .unwrap_or(false);
     let (mcp_config_path, system_prompt) = if !shell_only && role.as_deref() == Some("conductor") {
         let mcp_port = fleet.mcp_port.load(Ordering::SeqCst);
         (
             crate::fleet::write_mcp_config(mcp_port, &session_id),
             Some(crate::fleet::CONDUCTOR_PERSONA.to_string()),
+        )
+    } else if has_mission {
+        let mcp_port = fleet.mcp_port.load(Ordering::SeqCst);
+        (
+            crate::fleet::write_mcp_config(mcp_port, &session_id),
+            Some(crate::fleet::WORKER_BRIEF_SUFFIX.to_string()),
         )
     } else {
         (None, None)
@@ -765,16 +788,20 @@ pub fn run() {
         .manage(Arc::new(Store::new()))
         .manage(Arc::new(HookState::default()))
         .manage(Arc::new(crate::fleet::FleetState::default()))
+        .manage(Arc::new(crate::board::BoardState::default()))
         .manage(Arc::new(claude_usage::ClaudeAuth::default()))
         .manage(Arc::new(hookbus::HookBus::default()))
         .manage(Arc::new(broker::Broker::default()))
         .manage(Arc::new(broker::Presence::default()))
         .setup(|app| {
             let fleet = app.state::<Arc<crate::fleet::FleetState>>().inner().clone();
+            let board = app.state::<Arc<crate::board::BoardState>>().inner().clone();
             let hook_state = app.state::<Arc<HookState>>().inner().clone();
             let bus = app.state::<Arc<hookbus::HookBus>>().inner().clone();
             let broker = app.state::<Arc<broker::Broker>>().inner().clone();
             let presence = app.state::<Arc<broker::Presence>>().inner().clone();
+            let pty = app.state::<Arc<PtyManager>>().inner().clone();
+            let store = app.state::<Arc<Store>>().inner().clone();
             hooks::start(
                 app.handle().clone(),
                 hook_state,
@@ -782,11 +809,11 @@ pub fn run() {
                 broker,
                 presence,
                 fleet.clone(),
+                store.clone(),
+                pty.clone(),
             );
             bridge::start(app.handle().clone());
-            let pty = app.state::<Arc<PtyManager>>().inner().clone();
-            let store = app.state::<Arc<Store>>().inner().clone();
-            fleet_mcp::start(app.handle().clone(), store, pty, fleet);
+            fleet_mcp::start(app.handle().clone(), store, pty, fleet, board);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

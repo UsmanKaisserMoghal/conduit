@@ -50,6 +50,7 @@ fn forward_to_bus(bus: &HookBus, session: Option<String>, event: String, body: V
 }
 
 /// Boot the listener on the first free port in 8423..=8443 (same range as Swift).
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     app: AppHandle,
     state: Arc<HookState>,
@@ -57,6 +58,8 @@ pub fn start(
     broker: Arc<Broker>,
     presence: Arc<Presence>,
     fleet: Arc<crate::fleet::FleetState>,
+    store: Arc<crate::store::Store>,
+    pty: Arc<crate::pty::PtyManager>,
 ) {
     thread::spawn(move || {
         let mut server: Option<Server> = None;
@@ -107,6 +110,30 @@ pub fn start(
 
             // Mirror status into the fleet map so the Conductor can read it (fleet_list).
             fleet.record(&session, &event, &parsed);
+
+            // SPEC-D: reactively wake the project's Conductor instead of making it poll
+            // fleet_list on a timer. Only for a wake-eligible event (worker stop /
+            // needsInput), only when the Conductor is not mid-turn, and debounced so a
+            // burst of near-simultaneous worker events collapses into one nudge.
+            if crate::fleet::is_wake_event(&event) {
+                if let Some(snap) = store.fleet_snapshot(&session) {
+                    if let Some(conductor) = crate::fleet::resolve_wake_target(&snap, &session) {
+                        let status = fleet
+                            .snapshot()
+                            .get(&conductor.id)
+                            .map(|s| s.status.clone())
+                            .unwrap_or_default();
+                        if crate::fleet::conductor_wakeable(&status)
+                            && fleet.should_wake_now(&conductor.id)
+                        {
+                            let nudge = format!(
+                                "[Conduit] worker {session} reported \"{event}\" -- check fleet_list / fleet_results.\r"
+                            );
+                            let _ = pty.write(&conductor.id, &nudge);
+                        }
+                    }
+                }
+            }
 
             // Dev-only raw capture so we can inspect undocumented payloads
             // (Task*, SessionStart, Subagent*). Enable with CONDUIT_HOOK_LOG=1.

@@ -20,9 +20,10 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+use crate::board::{BoardKind, BoardRecord, BoardState};
 use crate::fleet::{self, FleetState};
 use crate::pty::PtyManager;
-use crate::store::{SessionRole, Store};
+use crate::store::{Session, SessionRole, Store};
 
 /// How many bytes of recent output `fleet_peek` returns.
 const PEEK_BYTES: usize = 8192;
@@ -33,6 +34,7 @@ struct Ctx {
     store: Arc<Store>,
     pty: Arc<PtyManager>,
     fleet: Arc<FleetState>,
+    board: Arc<BoardState>,
     conductor_id: String,
 }
 
@@ -59,9 +61,15 @@ pub fn tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "fleet_spawn",
-            "description": "Create a new worktree-isolated worker on its own branch and start it on `task`.",
+            "description": "Create a new worktree-isolated worker on its own branch and start it on `task`. Optionally add a structured mission brief (objective/outputShape/boundaries) -- recorded so peers can see what this worker was set out to do (fleet_roster) even before it reports back.",
             "inputSchema": { "type": "object",
-                "properties": { "task": { "type": "string" }, "name": { "type": "string" } },
+                "properties": {
+                    "task": { "type": "string" },
+                    "name": { "type": "string" },
+                    "objective": { "type": "string", "description": "The mandate, if different/more precise than `task`." },
+                    "outputShape": { "type": "string", "description": "What a done result should look like." },
+                    "boundaries": { "type": "string", "description": "What the worker must NOT do." }
+                },
                 "required": ["task"] }
         }),
         json!({
@@ -75,6 +83,25 @@ pub fn tool_specs() -> Vec<Value> {
             "name": "fleet_stop",
             "description": "Stop a worker's running process. The human is asked to confirm first.",
             "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }
+        }),
+        json!({
+            "name": "fleet_result",
+            "description": "Report this session's structured outcome back to the project. Call this before you finish -- it replaces a lossy terminal scrape with a real hand-back. Callable by workers too (not just the Conductor).",
+            "inputSchema": { "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["success", "failure", "partial"] },
+                    "summary": { "type": "string" },
+                    "artifactPaths": { "type": "array", "items": { "type": "string" } },
+                    "tokens": { "type": "object", "properties": {
+                        "input": { "type": "number" }, "output": { "type": "number" }
+                    } }
+                },
+                "required": ["status", "summary"] }
+        }),
+        json!({
+            "name": "fleet_results",
+            "description": "List the structured results workers in this project have reported so far, newest last. Best-effort: a missing result means the worker hasn't called fleet_result yet, not that it failed.",
+            "inputSchema": { "type": "object", "properties": {} }
         }),
     ]
 }
@@ -116,8 +143,53 @@ fn resolve_pair(
     Ok((caller, target))
 }
 
+/// Tools a Worker-role caller may invoke -- the vertical/horizontal DATA tools, never
+/// anything that spawns, commands, or observes a sibling session. Extended in Phase 5
+/// with "fleet_note"/"fleet_inbox" once those tools exist (design doc §2.0).
+const WORKER_ALLOWED: &[&str] = &["fleet_result"];
+
+/// Every tool call MUST pass through this before touching Store/Pty/Board. Conductor:
+/// all tools. Worker: only `WORKER_ALLOWED`. Takes `&Store` (not `&Ctx`) so it's testable
+/// without a Tauri `AppHandle`.
+fn authorize(store: &Store, conductor_id: &str, tool: &str) -> Result<(), String> {
+    let snap = store
+        .fleet_snapshot(conductor_id)
+        .ok_or("caller-not-found")?;
+    let caller = snap
+        .sessions
+        .iter()
+        .find(|s| s.id == conductor_id)
+        .ok_or("caller-not-found")?;
+    match caller.role {
+        SessionRole::Conductor => Ok(()),
+        SessionRole::Worker if WORKER_ALLOWED.contains(&tool) => Ok(()),
+        SessionRole::Worker => Err("worker-role-cannot-orchestrate".into()),
+    }
+}
+
+/// Filter board records to only those whose author the caller may read, per the design's
+/// blanket rule: every board read is filtered by `can_read` + silo/clearance/local_only.
+/// Shared by `fleet_results` (SPEC-C), and later `fleet_inbox` (Phase 5) / `fleet_roster`
+/// (Phase 7).
+fn readable_by(
+    records: Vec<BoardRecord>,
+    caller: &Session,
+    sessions: &[Session],
+) -> Vec<BoardRecord> {
+    records
+        .into_iter()
+        .filter(|r| {
+            sessions
+                .iter()
+                .find(|s| s.id == r.author_session)
+                .is_some_and(|author| crate::store::can_read(caller, author))
+        })
+        .collect()
+}
+
 /// Run one tool. Ok(text) becomes MCP text content; Err(text) becomes an isError result.
 fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> {
+    authorize(&ctx.store, &ctx.conductor_id, name)?;
     match name {
         "fleet_list" => {
             let snap = ctx
@@ -202,6 +274,20 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
                     SessionRole::Worker,
                 )
                 .ok_or("spawn-failed")?;
+            // SPEC-C: record the mission brief so peers can see what this worker was set
+            // out to do (fleet_roster, Phase 7) even before it reports back. `objective`
+            // falls back to `task` so an older/plain fleet_spawn call still yields *some*
+            // structured mandate, not nothing.
+            let mission = json!({
+                "agent": "claude",
+                "modelTier": Value::Null,
+                "objective": args.get("objective").and_then(|v| v.as_str()).unwrap_or(task),
+                "outputShape": args.get("outputShape").and_then(|v| v.as_str()),
+                "boundaries": args.get("boundaries").and_then(|v| v.as_str()),
+                "status": "running",
+            });
+            ctx.board
+                .append(BoardRecord::mission(&session.id, &snap.project_id, mission));
             // The frontend opens the tab (which spawns the PTY) and injects `task`
             // as the worker's initial prompt — Rust can't mint a terminal Channel.
             let _ = ctx.app.emit(
@@ -276,6 +362,51 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
             ctx.pty.kill(&format!("{id}::term"));
             Ok("stopped".into())
         }
+        "fleet_result" => {
+            let status = args
+                .get("status")
+                .and_then(|v| v.as_str())
+                .ok_or("missing status")?;
+            if !["success", "failure", "partial"].contains(&status) {
+                return Err("invalid status: must be success|failure|partial".into());
+            }
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .ok_or("missing summary")?;
+            let artifact_paths = args.get("artifactPaths").cloned().unwrap_or(json!([]));
+            let tokens = args.get("tokens").cloned().unwrap_or(Value::Null);
+            let snap = ctx
+                .store
+                .fleet_snapshot(&ctx.conductor_id)
+                .ok_or("caller-not-found")?;
+            // Schema honesty (design doc §6.1): tokens/confidence here are best-effort,
+            // self-reported by the worker -- routing must never treat them as ground truth.
+            ctx.board.append(BoardRecord::result(
+                &ctx.conductor_id,
+                &snap.project_id,
+                json!({
+                    "status": status,
+                    "summary": summary,
+                    "artifactPaths": artifact_paths,
+                    "tokens": tokens,
+                }),
+            ));
+            Ok("recorded".into())
+        }
+        "fleet_results" => {
+            let snap = ctx
+                .store
+                .fleet_snapshot(&ctx.conductor_id)
+                .ok_or("caller-not-found")?;
+            let caller = snap
+                .sessions
+                .iter()
+                .find(|s| s.id == ctx.conductor_id)
+                .ok_or("caller-not-found")?;
+            let records = ctx.board.query(&snap.project_id, Some(BoardKind::Result));
+            Ok(json!(readable_by(records, caller, &snap.sessions)).to_string())
+        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -297,7 +428,13 @@ fn json_response(body: String) -> Response<std::io::Cursor<Vec<u8>>> {
 
 /// Boot the fleet MCP server on the first free port in 8475..=8495 (clear of the
 /// hook server's 8423..=8443 and Conduit's other in-use port 8455).
-pub fn start(app: AppHandle, store: Arc<Store>, pty: Arc<PtyManager>, fleet: Arc<FleetState>) {
+pub fn start(
+    app: AppHandle,
+    store: Arc<Store>,
+    pty: Arc<PtyManager>,
+    fleet: Arc<FleetState>,
+    board: Arc<BoardState>,
+) {
     thread::spawn(move || {
         let mut server: Option<Server> = None;
         for candidate in 8475u16..=8495 {
@@ -317,17 +454,20 @@ pub fn start(app: AppHandle, store: Arc<Store>, pty: Arc<PtyManager>, fleet: Arc
             let store = store.clone();
             let pty = pty.clone();
             let fleet = fleet.clone();
-            thread::spawn(move || handle_request(request, app, store, pty, fleet));
+            let board = board.clone();
+            thread::spawn(move || handle_request(request, app, store, pty, fleet, board));
         }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_request(
     mut request: Request,
     app: AppHandle,
     store: Arc<Store>,
     pty: Arc<PtyManager>,
     fleet: Arc<FleetState>,
+    board: Arc<BoardState>,
 ) {
     // claude opens an optional SSE stream via GET; we don't push server->client, so
     // 405 makes it fall back to POST (validated in the Task 0 spike).
@@ -386,6 +526,7 @@ fn handle_request(
                 store,
                 pty,
                 fleet,
+                board,
                 conductor_id,
             };
             match dispatch_tool(name, &args, &ctx) {
@@ -420,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_includes_all_five() {
+    fn tools_list_includes_all_seven() {
         let names: Vec<String> = tool_specs()
             .into_iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
@@ -431,6 +572,8 @@ mod tests {
             "fleet_spawn",
             "fleet_send",
             "fleet_stop",
+            "fleet_result",
+            "fleet_results",
         ] {
             assert!(names.contains(&n.to_string()), "missing {n}");
         }
@@ -570,5 +713,136 @@ mod tests {
             !crate::store::can_read(&caller, &target),
             "a siloed worker's output must never be readable, even in-project"
         );
+    }
+
+    // ---- SPEC-C amendment: authorize() caller-role guardrail (design doc §2.0) ----
+
+    fn store_with_conductor_and_worker(tag: &str) -> (Store, Session, Session) {
+        let store = Store::for_test(&temp_dir(tag));
+        let proj = store.add_project("/repo".into());
+        let conductor = store
+            .add_session(
+                &proj.id,
+                "Conductor".into(),
+                false,
+                crate::agent::AgentId::Claude,
+                SessionRole::Conductor,
+            )
+            .unwrap();
+        let worker = store
+            .add_session(
+                &proj.id,
+                "Worker".into(),
+                true,
+                crate::agent::AgentId::Claude,
+                SessionRole::Worker,
+            )
+            .unwrap();
+        (store, conductor, worker)
+    }
+
+    #[test]
+    fn authorize_rejects_orchestration_tools_from_worker_role() {
+        let (store, _conductor, worker) = store_with_conductor_and_worker("authz_deny");
+        for tool in [
+            "fleet_spawn",
+            "fleet_send",
+            "fleet_stop",
+            "fleet_peek",
+            "fleet_list",
+        ] {
+            let err = authorize(&store, &worker.id, tool).unwrap_err();
+            assert_eq!(err, "worker-role-cannot-orchestrate", "tool={tool}");
+        }
+    }
+
+    #[test]
+    fn authorize_allows_fleet_result_from_worker_role() {
+        let (store, _conductor, worker) = store_with_conductor_and_worker("authz_allow_worker");
+        assert!(authorize(&store, &worker.id, "fleet_result").is_ok());
+    }
+
+    #[test]
+    fn authorize_allows_all_tools_from_conductor_role() {
+        let (store, conductor, _worker) = store_with_conductor_and_worker("authz_allow_conductor");
+        for tool in [
+            "fleet_list",
+            "fleet_peek",
+            "fleet_spawn",
+            "fleet_send",
+            "fleet_stop",
+            "fleet_result",
+            "fleet_results",
+        ] {
+            assert!(
+                authorize(&store, &conductor.id, tool).is_ok(),
+                "conductor should be allowed to call {tool}"
+            );
+        }
+    }
+
+    // ---- SPEC-C: fleet_result / fleet_results plumbing (readable_by) ----
+
+    #[test]
+    fn readable_by_hides_a_siloed_authors_records_from_an_over_clearance_reader() {
+        let store = Store::for_test(&temp_dir("readable_by"));
+        store.set_trust_settings(crate::store::TrustSettings { private_mode: true });
+        let proj = store.add_project("/repo".into());
+        let conductor = store
+            .add_session(
+                &proj.id,
+                "Conductor".into(),
+                false,
+                crate::agent::AgentId::Claude,
+                SessionRole::Conductor,
+            )
+            .unwrap();
+        let siloed_worker = store
+            .add_session(
+                &proj.id,
+                "Siloed".into(),
+                true,
+                crate::agent::AgentId::OpenCode,
+                SessionRole::Worker,
+            )
+            .unwrap();
+        store.set_session_trust(
+            &siloed_worker.id,
+            crate::store::SessionTrust {
+                silo: true,
+                ..Default::default()
+            },
+        );
+        let open_worker = store
+            .add_session(
+                &proj.id,
+                "Open".into(),
+                true,
+                crate::agent::AgentId::Claude,
+                SessionRole::Worker,
+            )
+            .unwrap();
+
+        let snap = store.fleet_snapshot(&conductor.id).unwrap();
+        let caller = snap.sessions.iter().find(|s| s.id == conductor.id).unwrap();
+        let records = vec![
+            BoardRecord::result(&siloed_worker.id, &proj.id, json!({"status": "success"})),
+            BoardRecord::result(&open_worker.id, &proj.id, json!({"status": "success"})),
+        ];
+
+        let visible = readable_by(records, caller, &snap.sessions);
+        assert_eq!(
+            visible.len(),
+            1,
+            "the siloed worker's result must be hidden"
+        );
+        assert_eq!(visible[0].author_session, open_worker.id);
+    }
+
+    #[test]
+    fn persona_teaches_the_brief_and_result_contract() {
+        assert!(crate::fleet::CONDUCTOR_PERSONA.contains("fleet_result"));
+        assert!(crate::fleet::CONDUCTOR_PERSONA.contains("fleet_results"));
+        assert!(crate::fleet::CONDUCTOR_PERSONA.contains("objective"));
     }
 }
