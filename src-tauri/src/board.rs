@@ -52,6 +52,25 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The hard cap on a `Note`'s `text` (SPEC-F). Enforced at every write path -- both
+/// `fleet_note`'s MCP arm (Phase 5) and the hook-channel `note` verb's ingestion point
+/// (`hooks.rs`) -- since a Tier-2 worker's hook body is attacker-shaped-if-forged.
+pub const NOTE_MAX_BYTES: usize = 512;
+
+/// Truncate `s` to at most `max_bytes` bytes, cutting at the nearest UTF-8 char
+/// boundary at or before that point (never splitting a multi-byte character, and never
+/// panicking on a boundary that doesn't land cleanly).
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 impl BoardRecord {
     fn new(project_id: &str, author_session: &str, kind: BoardKind, payload: Value) -> Self {
         BoardRecord {
@@ -76,11 +95,9 @@ impl BoardRecord {
         Self::new(project_id, author_session, BoardKind::Result, payload)
     }
 
-    /// A bare-minimum peer note on a named channel (SPEC-F, Phase 5): `{channel, text}`,
-    /// `text` capped at 512 bytes by the caller before this is constructed. Unused outside
-    /// tests until Phase 5 wires up `fleet_note` -- allowed rather than left as a silent
-    /// warning in the interim.
-    #[allow(dead_code)]
+    /// A bare-minimum peer note on a named channel (SPEC-F): `{channel, text}`, `text`
+    /// capped at `NOTE_MAX_BYTES` by the caller (via `truncate_utf8`) before this is
+    /// constructed -- this constructor does not re-check the cap itself.
     pub fn note(author_session: &str, project_id: &str, channel: &str, text: &str) -> Self {
         Self::new(
             project_id,
@@ -211,6 +228,31 @@ mod tests {
         assert_eq!(r.kind, BoardKind::Note);
         assert_eq!(r.payload["channel"], "project");
         assert_eq!(r.payload["text"], "hi there");
+    }
+
+    #[test]
+    fn truncate_utf8_leaves_short_strings_untouched() {
+        assert_eq!(truncate_utf8("hello", 512), "hello");
+    }
+
+    #[test]
+    fn truncate_utf8_cuts_at_the_byte_limit() {
+        let s = "a".repeat(600);
+        let t = truncate_utf8(&s, 512);
+        assert_eq!(t.len(), 512);
+    }
+
+    #[test]
+    fn truncate_utf8_never_splits_a_multibyte_char() {
+        // Each '€' is 3 bytes; a 512-byte cut would otherwise land mid-character.
+        let s = "€".repeat(200); // 600 bytes
+        let t = truncate_utf8(&s, 512);
+        assert!(t.len() <= 512);
+        assert!(std::str::from_utf8(t.as_bytes()).is_ok());
+        assert!(
+            t.chars().all(|c| c == '€'),
+            "no partial character in the output"
+        );
     }
 
     #[test]

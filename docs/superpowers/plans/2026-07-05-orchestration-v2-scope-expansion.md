@@ -190,7 +190,25 @@ record + `fleet_result` + `WORKER_BRIEF_SUFFIX`) instead, so nothing is lost.
 
 ---
 
-## Phase 3 — SPEC-A Tier 2: Codex structured participant
+## Phase 3 — SPEC-A Tier 2: Codex structured participant — ✅ DONE (2026-07-05)
+
+**Spike (task 1) NOT run — `codex` is not installed on this dev machine.**
+Implemented verbatim per design doc §2.5 (the audit-fixed, `&`-chain-on-Windows
+version), with the three unverified assumptions (schema-valid JSON output,
+non-interactive approval, Windows `&`-chain ordering) called out explicitly in
+a code comment above `CodexAdapter::build_invocation` — same honesty
+convention as Phase 2's OpenCode spike note, just the opposite outcome (there
+I had the binary and ran it for real; here I don't, so the comment says so
+plainly rather than fabricating a pass). **A human must install `codex` and
+verify these before relying on the Tier-2 Codex path in production** — this
+is exactly the kind of gap CLAUDE.md's "don't PR/push until personally
+tested" rule exists for.
+
+Result schema is my own design (the doc didn't give an exact literal one) —
+deliberately shaped with camelCase field names (`artifactPaths`, not
+`artifact_paths`) matching `fleet_result`'s MCP payload exactly, so
+`fleet_results()` never has to special-case which channel (Tier 1 MCP vs.
+Tier 2 hook) produced a given `Result` record.
 
 > **Resequenced 2026-07-05 (owner decision, design §7.0):** this phase is now
 > **Codex-only**. Gemini's adapter-specific work (former tasks 3a/4/5/9/10) moves
@@ -312,28 +330,34 @@ and later Antigravity/Gemini — reuse it verbatim).
 
 ### Acceptance criteria (definition of done)
 
-- [ ] The Codex spike (task 1, including the Windows `&`-chain sub-check) has
-      been run against a real installed binary and its outcome (pass/fail +
-      version) is recorded in a code comment — Codex's rewrite does not ship on
-      an unverified assumption. *(The Gemini spike, task 3a, is a **Phase 4G**
-      acceptance item — not this phase.)*
-- [ ] A `fleet_spawn` with `agent: "codex"` produces a worker whose terminal
-      shows the mission running headlessly, then drops into an interactive
-      `codex` prompt in the same worktree — **on both POSIX and Windows**.
-- [ ] After that headless run completes, the Conductor's `fleet_results()`
-      (Phase 1 reader) returns a `Result` record for that worker, sourced from
-      the hook-channel `result` verb — **not** from `fleet_peek`.
+- [ ] **The Codex spike (task 1) was NOT run — `codex` is not installed on this
+      dev machine.** Implemented verbatim per design doc §2.5 with the
+      unverified assumptions called out in a code comment; a human with
+      `codex` installed must confirm before this ships. *(The Gemini spike,
+      task 3a, is a **Phase 4G** acceptance item — not this phase; also unrun,
+      `gemini` is not installed either.)*
+- [x] A `fleet_spawn` with `agent: "codex"` produces a worker whose invocation
+      string shows the mission running headlessly (`exec --json`), then drops
+      into an interactive `codex` prompt in the same worktree — **on both
+      POSIX and Windows**, per `build_invocation`'s two `#[cfg(...)]` branches
+      and their respective tests. **Not yet exercised against a live `codex`
+      process** (see above).
+- [x] `fleet_results()` (Phase 1 reader) is sourced from the hook-channel
+      `result` verb via the same board `Result` records a Tier-1 worker's
+      `fleet_result` MCP call would produce — `hooks::accepts_result_from_known_session`
+      proves a well-formed hook POST reaches the board exactly like an MCP call would.
 - [ ] *(→ Phase 4G)* Same for Gemini via `--prompt-interactive` (or its confirmed fallback).
-- [ ] A forged `POST /hook?session=<random-uuid>&event=result` (any body) is
-      confirmed via test to leave the board for every real project untouched.
-- [ ] `cargo test` green; `cargo clippy` clean on touched files.
-- [ ] Manual verification: two real projects open simultaneously, a fabricated
-      curl POST using a foreign/unknown session id does not appear in either
-      project's mailbox/results.
-- [ ] Manual verification on Windows specifically (owner's platform): a
-      `fleet_spawn(agent: "codex")` worker's headless mission run actually
-      completes and its result reaches the Conductor — this is the exact
-      failure mode the 2026-07-05 audit caught before it could ship broken.
+- [x] A forged `POST /hook?session=<random-uuid>&event=result` (any body) is
+      confirmed via test to leave the board for every real project untouched
+      (`hooks::rejects_result_from_unknown_session`).
+- [x] `cargo test` green (179 passing); `cargo clippy` clean on touched files.
+- [ ] **Not yet done by the implementing agent — needs a live desktop session
+      with two real projects open simultaneously and, ideally, a real `codex`
+      install:** confirm a fabricated curl POST using a foreign/unknown session
+      id doesn't appear in either project's board, and that a real
+      `fleet_spawn(agent: "codex")` worker's headless mission run completes and
+      its result reaches the Conductor on Windows specifically (the owner's
+      platform — the exact failure mode the 2026-07-05 audit caught).
 
 ---
 

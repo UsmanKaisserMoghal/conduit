@@ -72,6 +72,17 @@ pub fn apply_event(s: &mut FleetStatus, event: &str, body: &Value) {
             s.status = "done".into();
             s.activity = None;
         }
+        // SPEC-A Tier 2 (shared hook-channel infra): a Tier-2 worker's structured
+        // hand-back. This arm only updates the lightweight status mirror `fleet_list`
+        // reads -- the board (the source of truth `fleet_results` reads) is appended to
+        // in `hooks.rs`, which is the one place with `Store` access to gate it.
+        "result" => {
+            s.status = "done".into();
+            s.activity = None;
+        }
+        // A peer note (SPEC-F, Phase 5). Status mirror untouched; the board append (like
+        // "result" above) happens in hooks.rs.
+        "note" => {}
         "notification" => {
             s.status = "needsInput".into();
         }
@@ -314,6 +325,32 @@ mod tests {
 
         apply_event(&mut s, "sessionend", &serde_json::json!({}));
         assert_eq!(s.status, "idle");
+    }
+
+    #[test]
+    fn apply_event_result_marks_done() {
+        let mut s = FleetStatus::default();
+        apply_event(&mut s, "prompt", &serde_json::json!({}));
+        assert_eq!(s.status, "running");
+        apply_event(&mut s, "result", &serde_json::json!({"status": "success"}));
+        assert_eq!(s.status, "done");
+        assert!(s.activity.is_none());
+    }
+
+    #[test]
+    fn apply_event_note_leaves_status_untouched() {
+        let mut s = FleetStatus::default();
+        apply_event(&mut s, "prompt", &serde_json::json!({}));
+        assert_eq!(s.status, "running");
+        apply_event(
+            &mut s,
+            "note",
+            &serde_json::json!({"channel": "project", "text": "hi"}),
+        );
+        assert_eq!(
+            s.status, "running",
+            "a note must not change lifecycle status"
+        );
     }
 
     #[test]

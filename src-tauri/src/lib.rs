@@ -211,6 +211,20 @@ fn pty_spawn(
         if let Some(mission) = &mission_record {
             hooks::write_mission_context(&wt_path, &mission.payload);
         }
+        // SPEC-A Tier 2: Codex has no MCP, so its structured result rides the hook
+        // channel instead -- provision the schema (and, on Windows, the curl helper
+        // script) its build_invocation references, for every Codex worktree spawn, not
+        // only a fleet-spawned one (a manual Codex session run with "use worktree" gets
+        // the same `codex exec` result-reporting behavior for free).
+        if agent == crate::agent::AgentId::Codex {
+            if let Err(e) = hooks::write_codex_result_schema(&wt_path) {
+                eprintln!("conduit: failed to write codex result schema: {e}");
+            }
+            #[cfg(windows)]
+            if let Err(e) = hooks::write_codex_result_script(&wt_path, port) {
+                eprintln!("conduit: failed to write codex result script: {e}");
+            }
+        }
         (wt_path, None, None)
     } else {
         // Normal session: install this agent's status integration. Hook-based agents
@@ -866,6 +880,7 @@ pub fn run() {
                 fleet.clone(),
                 store.clone(),
                 pty.clone(),
+                board.clone(),
             );
             bridge::start(app.handle().clone());
             fleet_mcp::start(app.handle().clone(), store, pty, fleet, board);

@@ -280,17 +280,64 @@ impl ProviderAdapter for CodexAdapter {
     fn install_command(&self) -> Option<String> {
         Some("npm install -g @openai/codex".into())
     }
-    // Phase 1: launch fresh (Codex doesn't accept a caller-pinned session id);
-    // worktrees and resume are later phases. `_flags` is unused (no worktree flags
-    // are ever passed for an agent whose supports_worktree() is false).
+    // SPEC-A Tier 2: with a mission, run the mission headlessly (capturing a
+    // schema-constrained structured result to `.conduit/result.json`), curl that result
+    // to Conduit's own hook endpoint as the `result` verb, then ALWAYS continue into an
+    // interactive `codex` so the worker stays a durable, human-visible terminal (design
+    // doc §2.5). Without a mission (manual/non-fleet session), unchanged: launch fresh.
+    //
+    // **Spike NOT run (`codex` is not installed on this dev machine, 2026-07-05) --
+    // implemented verbatim per design doc §2.5, NOT independently verified against a live
+    // binary.** Three assumptions this depends on, per the design's own list, need a
+    // human to confirm before relying on this in production:
+    //   (a) `--output-last-message` + `--output-schema` together actually produce
+    //       schema-valid JSON, not plain text, on the installed `codex` build;
+    //   (b) `codex exec` doesn't hang on an interactive approval prompt in a non-TTY
+    //       context (may need `-a never`/`--full-auto` or similar -- flag name unverified);
+    //   (c) on Windows, the `&`-joined `cmd /K` chain below runs all three legs in order
+    //       regardless of any leg's exit code (the reason `&` was chosen over `&&`/`||`).
+    // If (a)/(b) fail: drop `--output-schema`, curl the plain-text `--output-last-message`
+    // wrapped client-side as `{"status":"unknown","summary":"<raw text>",
+    // "artifactPaths":[],"tokens":null}`, and note the degraded structuring here.
+    #[cfg_attr(windows, allow(unused_variables))]
     fn build_invocation(
         &self,
-        _session_id: &str,
+        session_id: &str,
         _projects_dir: Option<&Path>,
-        _flags: &str,
-        _initial_prompt: Option<&str>,
+        flags: &str,
+        initial_prompt: Option<&str>,
     ) -> String {
-        "codex || codex".to_string()
+        let Some(prompt) = initial_prompt else {
+            return "codex || codex".to_string();
+        };
+        let quoted = crate::pty::quote_arg(prompt);
+        // `.conduit/result.schema.json` (and, on Windows, `.conduit\result.cmd`) are
+        // provisioned by the same worktree-setup step that installs this adapter's
+        // HooksProfile -- see `hooks::write_codex_result_schema`/`write_codex_result_script`
+        // and their call site in `lib.rs`'s Conduit-driven worktree branch.
+        #[cfg(windows)]
+        {
+            // The curl call lives in the pre-written `.conduit\result.cmd` (a real file,
+            // no shell-escaping needed since Rust writes its bytes directly, not through a
+            // shell) so this outer invocation only ever chains three SIMPLE tokens with
+            // `&` (cmd.exe's actual separator) -- never an embedded quote-heavy command
+            // (pty.rs's own doc comment warns that's fragile under cmd's re-parse). `&`
+            // (not `&&`/`||`) runs every leg regardless of the previous leg's exit code:
+            // a failed `codex exec` must still be followed by the interactive fallback,
+            // and a failed curl must not abort the sequence either.
+            format!(
+                "codex{flags} exec --json --output-last-message .conduit\\result.json --output-schema .conduit\\result.schema.json {quoted} & call .conduit\\result.cmd & codex{flags}"
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let tail = format!(
+                "curl -s -m 5 -X POST -H \"Content-Type: application/json\" --data-binary @.conduit/result.json \"http://127.0.0.1:${{CONDUIT_HOOK_PORT:-0}}/hook?session=${{CONDUIT_SESSION_ID:-{session_id}}}&event=result\" >/dev/null 2>&1 || true"
+            );
+            format!(
+                "codex{flags} exec --json --output-last-message .conduit/result.json --output-schema .conduit/result.schema.json {quoted}; {tail}; codex{flags}"
+            )
+        }
     }
     fn hooks_profile(&self) -> Option<crate::hooks::HooksProfile> {
         use crate::hooks::{HookRow, HooksProfile};
@@ -317,6 +364,16 @@ impl ProviderAdapter for CodexAdapter {
                     event: "Stop",
                     matcher: None,
                     verb: "stop",
+                },
+                // SPEC-A Tier 2 (shared hook-channel infra): the structured hand-back for
+                // an adapter with no MCP. Codex's rollout is unverified for >1 hook per
+                // event (flagged in the design doc); if that turns out to be the case, the
+                // fallback is folding this into the same command string as the `stop` row
+                // above rather than two separate HookRows.
+                HookRow {
+                    event: "Stop",
+                    matcher: None,
+                    verb: "result",
                 },
                 HookRow {
                     event: "PreCompact",
@@ -753,6 +810,66 @@ mod tests {
         assert_eq!(CodexAdapter.binary(), "codex");
         assert!(!CodexAdapter.supports_worktree());
         assert!(CodexAdapter.env_overrides().is_empty());
+    }
+
+    #[test]
+    fn codex_without_prompt_is_unchanged() {
+        // Regression guard: a manual/non-fleet Codex session's invocation must stay
+        // exactly the pre-Tier-2 constant on every platform.
+        assert_eq!(
+            CodexAdapter.build_invocation("sid", None, "", None),
+            "codex || codex"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn codex_with_prompt_chains_exec_then_interactive() {
+        let cmd = CodexAdapter.build_invocation("sid-1", None, "", Some("say hello"));
+        assert!(cmd.contains("exec --json"), "{cmd}");
+        assert!(
+            cmd.contains("--output-schema .conduit/result.schema.json"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("event=result"), "{cmd}");
+        assert!(cmd.ends_with("; codex"), "{cmd}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn codex_with_prompt_and_flags_ends_with_flagged_fallback() {
+        let cmd = CodexAdapter.build_invocation("sid-1", None, " --worktree 'wt'", Some("hi"));
+        assert!(cmd.ends_with("; codex --worktree 'wt'"), "{cmd}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_with_prompt_uses_ampersand_chain_on_windows() {
+        let cmd = CodexAdapter.build_invocation("sid-1", None, "", Some("say hello"));
+        // Every separator is `&` (cmd.exe's actual chain operator) -- never `;`, which
+        // cmd.exe doesn't understand as a command separator at all.
+        assert!(cmd.contains(" & call .conduit\\result.cmd & "), "{cmd}");
+        assert!(
+            cmd.contains("--output-schema .conduit\\result.schema.json"),
+            "{cmd}"
+        );
+        // No embedded double-quote inlined into this single `cmd /K` argument -- the curl
+        // call itself lives in the pre-written result.cmd file instead.
+        assert!(!cmd.contains("curl"), "{cmd}");
+        assert!(cmd.ends_with("codex"), "{cmd}");
+    }
+
+    #[test]
+    fn codex_hooks_profile_result_row_added() {
+        let rows = CodexAdapter.hooks_profile().unwrap().rows;
+        assert!(
+            rows.iter().any(|r| r.event == "Stop" && r.verb == "stop"),
+            "existing stop row must survive"
+        );
+        assert!(
+            rows.iter().any(|r| r.event == "Stop" && r.verb == "result"),
+            "new result row must be present alongside it"
+        );
     }
 
     #[test]

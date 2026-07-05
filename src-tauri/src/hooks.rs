@@ -60,6 +60,7 @@ pub fn start(
     fleet: Arc<crate::fleet::FleetState>,
     store: Arc<crate::store::Store>,
     pty: Arc<crate::pty::PtyManager>,
+    board: Arc<crate::board::BoardState>,
 ) {
     thread::spawn(move || {
         let mut server: Option<Server> = None;
@@ -135,6 +136,23 @@ pub fn start(
                 }
             }
 
+            // SPEC-A Tier 2 / SPEC-F (shared hook-channel infra): `result`/`note` are
+            // HIGH-STAKES verbs -- data another session or the Conductor may act on --
+            // unlike the other lifecycle verbs, which only ever move a cosmetic status
+            // dot. An unknown session posting one is dropped entirely -- not mirrored,
+            // not forwarded to the bus/webview either (the `continue`) -- unlike the
+            // other verbs (prompt/pretool/todos/stop/notification/sessionstart/
+            // sessionend), which stay exactly as forgeable as before: a conscious scope
+            // line, not an oversight (Audit Finding 2).
+            if (event == "result" || event == "note")
+                && ingest_high_stakes_verb(&store, &board, &session, &event, &parsed).is_err()
+            {
+                if std::env::var("CONDUIT_HOOK_LOG").as_deref() == Ok("1") {
+                    eprintln!("[hook] rejected {event} from unknown session={session}");
+                }
+                continue;
+            }
+
             // Dev-only raw capture so we can inspect undocumented payloads
             // (Task*, SessionStart, Subagent*). Enable with CONDUIT_HOOK_LOG=1.
             if std::env::var("CONDUIT_HOOK_LOG").as_deref() == Ok("1") {
@@ -154,6 +172,44 @@ pub fn start(
             );
         }
     });
+}
+
+/// Build the board record a `result`/`note` hook event should append, from the
+/// already-parsed body. Pure (no I/O), so it's directly unit-testable.
+fn hook_record_for(
+    session: &str,
+    project_id: &str,
+    event: &str,
+    parsed: &Value,
+) -> crate::board::BoardRecord {
+    if event == "result" {
+        crate::board::BoardRecord::result(session, project_id, parsed.clone())
+    } else {
+        let channel = parsed.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+        // Enforced at this ingestion point too, not only in fleet_note's MCP arm
+        // (Phase 5) -- a Tier-2 body is attacker-shaped-if-forged, so cap it the same
+        // way regardless of write path. Truncated (not rejected) since the hook channel
+        // is fire-and-forget -- there's no response value for a Tier-2 worker to react to.
+        let raw = parsed.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let text = crate::board::truncate_utf8(raw, crate::board::NOTE_MAX_BYTES);
+        crate::board::BoardRecord::note(session, project_id, channel, text)
+    }
+}
+
+/// SPEC-A Tier 2 / SPEC-F: resolve project ownership via `fleet_snapshot`
+/// (deny-by-default, the same primitive SPEC-0 uses for `fleet_peek`/`fleet_send`)
+/// before ever writing to the board. `Err(())` for an unknown session id -- the caller
+/// decides whether to log and always `continue`s the request either way.
+fn ingest_high_stakes_verb(
+    store: &crate::store::Store,
+    board: &crate::board::BoardState,
+    session: &str,
+    event: &str,
+    parsed: &Value,
+) -> Result<(), ()> {
+    let snap = store.fleet_snapshot(session).ok_or(())?;
+    board.append(hook_record_for(session, &snap.project_id, event, parsed));
+    Ok(())
 }
 
 /// Blocking approval handler. With no phone attached to the session it returns no
@@ -303,6 +359,51 @@ export const ConduitStatus = async () => ({
 });
 "#;
     TEMPLATE.replace("__PORT__", &port.to_string())
+}
+
+/// The JSON Schema `codex exec --output-schema` is asked to constrain its structured
+/// result to. Field names deliberately match the CAMEL-CASE shape `fleet_result`'s MCP
+/// payload already uses (`artifactPaths`, not `artifact_paths`) so a `Result` record is
+/// shaped identically regardless of whether Tier 1 (MCP) or Tier 2 (this hook channel)
+/// produced it -- `fleet_results()` never has to special-case which channel a record
+/// came from. Cross-platform -- both the POSIX and Windows `CodexAdapter::
+/// build_invocation` branches pass `--output-schema .conduit/result.schema.json`.
+const CODEX_RESULT_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "status": { "type": "string", "enum": ["success", "failure", "partial"] },
+    "summary": { "type": "string" },
+    "artifactPaths": { "type": "array", "items": { "type": "string" } },
+    "tokens": { "type": "object" }
+  },
+  "required": ["status", "summary"]
+}
+"#;
+
+/// Write `.conduit/result.schema.json` into a Codex fleet worker's worktree, so
+/// `codex exec --output-schema` has something to constrain its result to. Called once at
+/// worktree-provisioning time, cross-platform.
+pub fn write_codex_result_schema(worktree_path: &str) -> std::io::Result<()> {
+    let dir = Path::new(worktree_path).join(".conduit");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("result.schema.json"), CODEX_RESULT_SCHEMA)
+}
+
+/// Windows-only: write `.conduit\result.cmd`, the helper script `CodexAdapter::
+/// build_invocation`'s Windows branch `call`s. Exists because embedding a quote-heavy curl
+/// command directly inside a single `cmd /K` argument is fragile under cmd's re-parse
+/// (see `pty.rs`'s own doc comment on `win_quote`) -- writing the bytes straight to a file
+/// sidesteps that entirely. The port is baked in directly (stable for the app's lifetime,
+/// same convention as `command()`'s Windows branch above); the session id is read from
+/// `%CONDUIT_SESSION_ID%` at run time since it varies per spawn.
+#[cfg(windows)]
+pub fn write_codex_result_script(worktree_path: &str, port: u16) -> std::io::Result<()> {
+    let dir = Path::new(worktree_path).join(".conduit");
+    fs::create_dir_all(&dir)?;
+    let content = format!(
+        "@echo off\r\ncurl -s -m 5 -X POST -H \"Content-Type: application/json\" --data-binary @.conduit\\result.json \"http://127.0.0.1:{port}/hook?session=%CONDUIT_SESSION_ID%&event=result\" >NUL 2>&1\r\n"
+    );
+    fs::write(dir.join("result.cmd"), content)
 }
 
 /// §7.4 research lever: write the mission's objective/outputShape/boundaries into the
@@ -865,6 +966,83 @@ mod tests {
             "pretool mapping missing: {js}"
         );
         assert!(js.contains("chat.message"), "prompt mapping missing: {js}");
+    }
+
+    // ---- SPEC-A Tier 2 / SPEC-F: shared hook-channel infra ----
+
+    fn store_with_one_session(tag: &str) -> (crate::store::Store, String, String) {
+        use crate::store::{SessionRole, Store};
+        let dir =
+            std::env::temp_dir().join(format!("conduit_hooks_store_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::for_test(&dir);
+        let proj = store.add_project("/repo".into());
+        let worker = store
+            .add_session(
+                &proj.id,
+                "Worker".into(),
+                true,
+                crate::agent::AgentId::Codex,
+                SessionRole::Worker,
+            )
+            .unwrap();
+        (store, proj.id, worker.id)
+    }
+
+    #[test]
+    fn rejects_result_from_unknown_session() {
+        let (store, project_id, _worker_id) = store_with_one_session("reject");
+        let board = crate::board::BoardState::default();
+        let res = ingest_high_stakes_verb(
+            &store,
+            &board,
+            "totally-unknown-session-id",
+            "result",
+            &json!({"status": "success", "summary": "done"}),
+        );
+        assert!(res.is_err());
+        assert!(
+            board.query(&project_id, None).is_empty(),
+            "a forged result from an unknown session must never reach the board"
+        );
+    }
+
+    #[test]
+    fn accepts_result_from_known_session() {
+        let (store, project_id, worker_id) = store_with_one_session("accept");
+        let board = crate::board::BoardState::default();
+        let res = ingest_high_stakes_verb(
+            &store,
+            &board,
+            &worker_id,
+            "result",
+            &json!({"status": "success", "summary": "done"}),
+        );
+        assert!(res.is_ok());
+        let records = board.query(&project_id, Some(crate::board::BoardKind::Result));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].author_session, worker_id);
+        assert_eq!(records[0].payload["summary"], "done");
+    }
+
+    #[test]
+    fn note_verb_enforces_512_byte_cap() {
+        let (store, project_id, worker_id) = store_with_one_session("note_cap");
+        let board = crate::board::BoardState::default();
+        let oversized = "x".repeat(1000);
+        ingest_high_stakes_verb(
+            &store,
+            &board,
+            &worker_id,
+            "note",
+            &json!({"channel": "project", "text": oversized}),
+        )
+        .unwrap();
+        let notes = board.query(&project_id, Some(crate::board::BoardKind::Note));
+        assert_eq!(notes.len(), 1);
+        let text = notes[0].payload["text"].as_str().unwrap();
+        assert!(text.len() <= crate::board::NOTE_MAX_BYTES);
     }
 
     // ---- §7.4: AGENTS.md mission block ----
