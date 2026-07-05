@@ -910,7 +910,32 @@ one real project.
 
 ---
 
-## Phase 10 — SPEC-H: routing intelligence + guardrails
+## Phase 10 — SPEC-H: routing intelligence + guardrails — ✅ DONE, one item explicitly deferred (2026-07-05)
+
+**Deterministic guardrails, from the baseline's own task list:**
+- `MAX_WORKERS = 8` — already existed.
+- Spawn-depth cap = 1 — already enforced by Phase 1's `authorize()` (a
+  Worker-role caller can never call `fleet_spawn`), now with a dedicated,
+  clearly-named regression test (`fleet_spawn_refused_when_caller_resolves_to_worker`)
+  in addition to the existing parameterized one.
+- Spawns-per-time-window limiter — **new this phase**
+  (`MAX_SPAWNS_PER_MINUTE_PER_CONDUCTOR = 4`), reusing the exact rolling-window
+  mechanism Phase 5's mailbox rate limit already established (extracted into a
+  shared `rate_limited()` helper once a second near-identical use appeared).
+  This closes a YAGNI deferral explicitly logged when the original Conductor
+  shipped (v0.3.0): "a time-windowed limiter is deferred."
+- **Explicitly NOT done: extending the human-confirm handshake to gate
+  cost-threshold-crossing spawns.** `request_stop_confirmation`'s pattern
+  (emit an event, block on a channel with a timeout) requires a NEW frontend
+  modal to answer it -- unlike the rate/depth/count guardrails above, this
+  can't be verified without launching the app and clicking through it, and
+  building it blind risks a real regression: any spawn that crossed the
+  chosen threshold would silently hang for 60s and then default-deny, since
+  no frontend listener exists yet to answer the confirmation. Left as a
+  clearly-flagged follow-up rather than shipped half-working.
+- "Optional per-session transcript-token ceiling" (baseline's own wording,
+  optional even there) — not implemented; would need the token-tracking
+  wiring Phase 8 also deferred (see that phase's notes).
 
 Unchanged in spirit from the baseline (`docs/superpowers/plans/2026-07-04-orchestration-v2-plan.md`,
 "Phase 4/SPEC-H"), with two additions specific to this scope expansion:
@@ -958,12 +983,22 @@ Unchanged in spirit from the baseline (`docs/superpowers/plans/2026-07-04-orches
    hard gates — pair with the deterministic local counters (baseline §6.4) for
    anything enforced.
 
-### Rust unit tests (additions)
+### Rust unit tests (additions) — ✅ all passing
 
-- `persona_teaches_native_subagent_before_fleet_spawn` — asserts the persona
-  mentions native/Task subagents *and* the `fleet_spawn`-only-for reservation.
+- `persona_teaches_native_subagent_before_fleet_spawn_guidance` — asserts the
+  persona mentions native/Task subagents *before* the `Tools:`/`fleet_spawn`
+  section (position-ordered, not just presence) *and* the
+  `fleet_spawn exists ONLY for` hard reservation.
 - `persona_effort_ladder_names_xhigh_as_opus_only`.
-- `persona_prefers_gemini_flash_over_pro` (or the equivalent routing-table check).
+- `persona_prefers_gemini_flash_over_pro`.
+- `persona_routes_mailbox_dependent_work_to_tier_1_only` (extra, pins the
+  tier-aware cascade addition).
+- `spawn_rate_limiter_trips_after_the_burst_cap` /
+  `spawn_rate_limit_is_independent_per_conductor` /
+  `spawn_rate_limit_resets_after_the_window_elapses` (the new deterministic
+  spawn-rate guardrail).
+- `fleet_spawn_refused_when_caller_resolves_to_worker` (dedicated depth-cap
+  regression, alongside the existing parameterized `authorize` tests).
 
 ---
 

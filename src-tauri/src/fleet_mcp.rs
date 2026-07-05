@@ -315,6 +315,11 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
             if !fleet::under_cap(fleet::worker_count(&snap.sessions)) {
                 return Err("worker-cap-reached".into());
             }
+            // SPEC-H: a hard, deterministic guardrail on burst fan-out -- independent of
+            // MAX_WORKERS (a total-count cap; this bounds RATE, not just count).
+            if !ctx.fleet.spawn_rate_ok(&ctx.conductor_id) {
+                return Err("spawn-rate-limited".into());
+            }
             let session = ctx
                 .store
                 .add_session(
@@ -1110,6 +1115,16 @@ mod tests {
         let (store, _conductor, worker) = store_with_conductor_and_worker("authz_mailbox");
         assert!(authorize(&store, &worker.id, "fleet_note").is_ok());
         assert!(authorize(&store, &worker.id, "fleet_inbox").is_ok());
+    }
+
+    #[test]
+    fn fleet_spawn_refused_when_caller_resolves_to_worker() {
+        // SPEC-H depth cap (invariant 5: "a worker cannot spawn workers"), pinned with
+        // its own name -- a worker is never even one level removed from orchestrating,
+        // enforced in code (authorize()), not just by convention.
+        let (store, _conductor, worker) = store_with_conductor_and_worker("depth_cap");
+        let err = authorize(&store, &worker.id, "fleet_spawn").unwrap_err();
+        assert_eq!(err, "worker-role-cannot-orchestrate");
     }
 
     // ---- SPEC-E: awareness (fleet_roster / fleet_capabilities) ----

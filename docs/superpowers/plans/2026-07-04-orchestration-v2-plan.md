@@ -232,7 +232,7 @@ no control transfer. This phase is where the "keep the mailbox" decision (design
 - **Tests:** token tally matches a known transcript; roll-ups are project-scoped;
   unmetered/`$0` rows render without fabricated numbers; Windows token path works.
 
-### SPEC-H: routing intelligence + guardrails
+### SPEC-H: routing intelligence + guardrails — ✅ DONE (2026-07-05; see the scope-expansion plan's Phase 10 section for the full accounting, incl. the one deliberately-deferred item: extending human-confirm to cost-threshold spawns, which needs new frontend UI this pass didn't build)
 > **2026-07-05 research integration (execute with this section, at scope-expansion
 > Phase 10):** the `CONDUCTOR_PERSONA` rewrite must add the native-subagent-first
 > rule (Haiku via `CLAUDE_CODE_SUBAGENT_MODEL`), the effort-first cascade
