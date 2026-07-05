@@ -114,6 +114,11 @@ fn pty_spawn(
     // manual/custom session that explicitly opted into the horizontal mailbox (SPEC-F: the
     // Sidebar "Share in project" toggle sets non-empty `channels`) -- a manual session with
     // no opt-in gets neither and stays fully isolated, per the baseline design's invariant 3.
+    // One session lookup, reused below for the mailbox opt-in check and the model_tier/
+    // effort resolution -- avoids repeating the fleet_snapshot scan three times.
+    let this_session = store
+        .fleet_snapshot(&session_id)
+        .and_then(|snap| snap.sessions.into_iter().find(|s| s.id == session_id));
     let mission_record = if !shell_only && role.as_deref() == Some("worker") {
         store.fleet_snapshot(&session_id).and_then(|snap| {
             board
@@ -126,11 +131,26 @@ fn pty_spawn(
     };
     let opted_into_mailbox = !shell_only
         && role.as_deref() == Some("worker")
-        && store
-            .fleet_snapshot(&session_id)
-            .and_then(|snap| snap.sessions.into_iter().find(|s| s.id == session_id))
+        && this_session
+            .as_ref()
             .is_some_and(|s| opts_into_mailbox(mission_record.is_some(), &s.channels));
     let gets_fleet_mcp = mission_record.is_some() || opted_into_mailbox;
+    // SPEC-B: model_tier -> concrete model id + effort, Claude only -- the only adapter
+    // with a verified per-invocation flag for either (`claude --help` lists both `--model
+    // <model>` and `--effort <low|medium|high|xhigh|max>`). Other adapters have no
+    // equivalent CLI knob today; model_tier/effort are still recorded on the Session (by
+    // fleet_spawn) so they're visible/queryable, just not acted on here.
+    let claude_model = (!shell_only && agent == crate::agent::AgentId::Claude)
+        .then(|| {
+            this_session
+                .as_ref()
+                .and_then(|s| s.model_tier.as_deref())
+                .and_then(|tier| crate::agent::model_for_tier(agent, tier))
+        })
+        .flatten();
+    let claude_effort = (!shell_only && agent == crate::agent::AgentId::Claude)
+        .then(|| this_session.as_ref().and_then(|s| s.effort.as_deref()))
+        .flatten();
     let is_conductor = !shell_only
         && role.as_deref() == Some("conductor")
         && agent == crate::agent::AgentId::Claude;
@@ -275,6 +295,8 @@ fn pty_spawn(
         suppress_remote,
         opencode,
         is_conductor,
+        claude_model.map(str::to_string),
+        claude_effort.map(str::to_string),
         on_event,
     )
 }

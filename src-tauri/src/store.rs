@@ -70,13 +70,19 @@ pub struct Session {
     /// editor; not yet consulted by `can_read` / `can_inject`.
     #[serde(default)]
     pub channels: Vec<String>,
-    /// Preferred model tier (e.g. "opus"/"sonnet"/"haiku", or a local model id). Reserved for
-    /// the Phase 4 per-agent tier routing.
+    /// Preferred model tier: "cheap" | "standard" | "hard" (SPEC-B, §7.5). Mapped to a
+    /// concrete per-adapter model id by `agent::model_for_tier`.
     #[serde(default)]
     pub model_tier: Option<String>,
     /// Seeded / "prefixed" memory injected at spawn as an appended system prompt. Phase 5.
     #[serde(default)]
     pub seed_memory: Option<String>,
+    /// Effort level: "low" | "medium" | "high" | "xhigh" | "max" (SPEC-B, §7.2). Only
+    /// Claude has a per-invocation effort control today (verified: `claude --help` lists
+    /// `--effort <level>` with exactly these five values) -- other adapters record this
+    /// but don't act on it (`agent::clamp_effort`'s doc comment explains why).
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// Directed READ policy: may `caller` read `target`'s output? The single source of truth for
@@ -118,6 +124,8 @@ pub struct SessionTrust {
     pub model_tier: Option<String>,
     #[serde(default)]
     pub seed_memory: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// A hit from the local sensitivity scanner. Surfaced to the UI as an ASSIST for the manual
@@ -729,6 +737,7 @@ impl Store {
                 s.channels = trust.channels;
                 s.model_tier = trust.model_tier;
                 s.seed_memory = trust.seed_memory;
+                s.effort = trust.effort;
                 break;
             }
         }

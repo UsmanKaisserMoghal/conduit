@@ -69,7 +69,10 @@ pub fn tool_specs() -> Vec<Value> {
                     "agent": { "type": "string", "enum": ["claude", "codex", "gemini", "opencode", "antigravity"], "description": "Defaults to \"claude\". See fleet_capabilities for what each agent is good at and its tier (structured-result support)." },
                     "objective": { "type": "string", "description": "The mandate, if different/more precise than `task`." },
                     "outputShape": { "type": "string", "description": "What a done result should look like." },
-                    "boundaries": { "type": "string", "description": "What the worker must NOT do." }
+                    "boundaries": { "type": "string", "description": "What the worker must NOT do." },
+                    "modelTier": { "type": "string", "enum": ["cheap", "standard", "hard"], "description": "Cost/capability tier, mapped to a concrete model per agent. Omit to use the agent's own default." },
+                    "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Claude only today. xhigh is Opus-only -- silently clamped to high on any other modelTier." },
+                    "accountId": { "type": "string", "description": "Pin this worker to a specific registered Claude account (Settings -> Accounts), instead of the global default." }
                 },
                 "required": ["task"] }
         }),
@@ -312,13 +315,38 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
                     SessionRole::Worker,
                 )
                 .ok_or("spawn-failed")?;
+            // SPEC-B, §7.2/§7.5: model_tier + effort, written onto the fresh session. Both
+            // are optional; a freshly created session already has every trust field at its
+            // default, so this can never clobber anything real. `clamp_effort` keeps what
+            // Conduit records in sync with what the API actually does with an
+            // Opus-only "xhigh" request on a cheaper tier.
+            let model_tier = args.get("modelTier").and_then(|v| v.as_str());
+            let effort = args
+                .get("effort")
+                .and_then(|v| v.as_str())
+                .map(|e| crate::agent::clamp_effort(e, model_tier));
+            if model_tier.is_some() || effort.is_some() {
+                ctx.store.set_session_trust(
+                    &session.id,
+                    crate::store::SessionTrust {
+                        model_tier: model_tier.map(str::to_string),
+                        effort: effort.map(str::to_string),
+                        ..Default::default()
+                    },
+                );
+            }
+            if let Some(account_id) = args.get("accountId").and_then(|v| v.as_str()) {
+                ctx.store
+                    .set_session_account(&session.id, Some(account_id.to_string()));
+            }
             // SPEC-C: record the mission brief so peers can see what this worker was set
             // out to do (fleet_roster, Phase 7) even before it reports back. `objective`
             // falls back to `task` so an older/plain fleet_spawn call still yields *some*
             // structured mandate, not nothing.
             let mission = json!({
                 "agent": agent_str,
-                "modelTier": Value::Null,
+                "modelTier": model_tier,
+                "effort": effort,
                 "objective": args.get("objective").and_then(|v| v.as_str()).unwrap_or(task),
                 "outputShape": args.get("outputShape").and_then(|v| v.as_str()),
                 "boundaries": args.get("boundaries").and_then(|v| v.as_str()),

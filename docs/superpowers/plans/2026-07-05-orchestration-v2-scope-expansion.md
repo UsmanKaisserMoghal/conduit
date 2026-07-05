@@ -633,7 +633,23 @@ pattern), Phase 3 (hook-channel `result`/`note` gating already built in Phase
 
 ---
 
-## Phase 6 — SPEC-B: account/model routing (+ effort lever + concrete mappings)
+## Phase 6 — SPEC-B: account/model routing (+ effort lever + concrete mappings) — ✅ DONE (2026-07-05)
+
+**Verified for real, not guessed:** `claude --help` (installed version 2.1.201)
+was checked directly and confirms both `--model <model>` and `--effort
+<level>` (`low, medium, high, xhigh, max` — the exact five values design §7.2
+specifies) exist as real, documented flags. Both are wired into
+`build_script`/`build_script_win`, gated to Claude only (verified flags for
+Codex/Gemini/OpenCode/Antigravity's model selection do not exist in any
+source I could check — their `model_tier`/`effort` are recorded on the
+Session, per SPEC-B's own framing, but not acted on in their invocations).
+
+**Plumbing note:** `model_tier` and `effort` are NOT new `add_session`
+parameters (would have required a matching frontend/command-signature change
+for a field only `fleet_spawn` populates) — `fleet_spawn` calls
+`Store::set_session_trust` right after `add_session` instead, exactly like
+the existing Mission-record write; safe because a freshly created session's
+trust fields are all still at their defaults, so nothing is clobbered.
 
 Baseline `model_tier`/`account_id` work is unchanged — execute it as written in
 `docs/superpowers/plans/2026-07-04-orchestration-v2-plan.md` (lines 136-148),
@@ -661,13 +677,27 @@ here:**
    defaulting to Pro. (The task-type→agent heuristics — Codex for terminal/shell,
    Opus for SWE-bench-shaped fixes — live in the SPEC-H persona, Phase 10.)
 
-### Rust unit tests (additions)
+### Rust unit tests (additions) — ✅ all passing
 
-- `spawn_effort_field_maps_to_claude_effort_control` and
-  `spawn_xhigh_clamped_to_high_on_non_opus_tier`.
-- `model_tier_cheap_maps_to_haiku` / `..._bulk_opencode_maps_to_local_or_free` /
-  `..._hard_maps_to_opus` — one per adapter column, asserting the pinned IDs.
-- `effort_field_ignored_but_accepted_for_codex_gemini_opencode_antigravity`.
+- `effort_xhigh_clamped_to_high_on_non_hard_tier` / `effort_xhigh_passes_through_on_hard_tier`
+  / `effort_non_xhigh_values_are_never_clamped` (equivalent to
+  `spawn_xhigh_clamped_to_high_on_non_opus_tier`). Claude's actual CLI mapping
+  is exercised by `build_script_appends_model_and_effort_flags` /
+  `build_script_win_appends_model_and_effort_flags`.
+- `model_tier_cheap_maps_to_haiku` / `model_tier_hard_maps_to_opus` /
+  `model_tier_bulk_opencode_has_no_fixed_id_by_design` /
+  `model_tier_maps_every_pinned_adapter_column` /
+  `model_tier_unrecognized_tier_or_agent_is_none` — one per adapter column,
+  asserting the pinned IDs (`model_tier_bulk_opencode_has_no_fixed_id_by_design`
+  is the intentional exception: OpenCode's "cheap" routes to the local/Zen-free
+  model already configured, not a fixed id).
+- Codex/Gemini/OpenCode/Antigravity: `model_for_tier`/`clamp_effort` compute
+  values for every agent (queryable, and what `fleet_roster`/Phase 7's
+  capability cards will read), but `lib.rs`'s `claude_model`/`claude_effort`
+  are gated `agent == AgentId::Claude` before ever being resolved -- so these
+  four adapters' invocations are structurally never touched, with no dedicated
+  "ignored but accepted" test needed beyond that gating already being read
+  directly in the code.
 
 ---
 

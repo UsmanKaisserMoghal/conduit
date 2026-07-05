@@ -167,6 +167,8 @@ impl PtyManager {
         suppress_remote: bool,
         opencode: Option<crate::agent::OpenCodeSpawnConfig>,
         is_conductor: bool,
+        model: Option<String>,
+        effort: Option<String>,
         on_event: Channel<String>,
     ) -> Result<(), String> {
         // Already running → re-attach the live reader to the new channel and force
@@ -227,6 +229,8 @@ impl PtyManager {
                     system_prompt.as_deref(),
                     initial_prompt.as_deref(),
                     projects_dir.as_deref(),
+                    model.as_deref(),
+                    effort.as_deref(),
                 );
                 cmd.args(["/K", inner.as_str()]);
             }
@@ -256,6 +260,8 @@ impl PtyManager {
                     system_prompt.as_deref(),
                     initial_prompt.as_deref(),
                     projects_dir.as_deref(),
+                    model.as_deref(),
+                    effort.as_deref(),
                 )
             };
             let mut cmd = CommandBuilder::new(&shell);
@@ -690,6 +696,8 @@ fn build_script(
     system_prompt: Option<&str>,
     initial_prompt: Option<&str>,
     projects_dir: Option<&Path>,
+    model: Option<&str>,
+    effort: Option<&str>,
 ) -> String {
     let mut flags = String::new();
     if let Some(name) = worktree {
@@ -703,6 +711,15 @@ fn build_script(
     }
     if let Some(sp) = system_prompt {
         flags.push_str(&format!(" --append-system-prompt {}", shell_quote(sp)));
+    }
+    // SPEC-B: only ever populated for Claude (the caller in lib.rs gates on
+    // agent == AgentId::Claude before resolving these) -- verified real flags, not a guess
+    // (`claude --help` lists both `--model <model>` and `--effort <level>`).
+    if let Some(m) = model {
+        flags.push_str(&format!(" --model {}", shell_quote(m)));
+    }
+    if let Some(e) = effort {
+        flags.push_str(&format!(" --effort {}", shell_quote(e)));
     }
     let invocation = adapter.build_invocation(session_id, projects_dir, &flags, initial_prompt);
     format!(
@@ -732,6 +749,8 @@ fn build_script_win(
     system_prompt: Option<&str>,
     initial_prompt: Option<&str>,
     projects_dir: Option<&Path>,
+    model: Option<&str>,
+    effort: Option<&str>,
 ) -> String {
     let mut flags = String::new();
     if let Some(name) = worktree {
@@ -745,6 +764,13 @@ fn build_script_win(
     }
     if let Some(sp) = system_prompt {
         flags.push_str(&format!(" --append-system-prompt {}", quote_arg(sp)));
+    }
+    // SPEC-B: only ever populated for Claude -- see build_script's matching comment.
+    if let Some(m) = model {
+        flags.push_str(&format!(" --model {}", quote_arg(m)));
+    }
+    if let Some(e) = effort {
+        flags.push_str(&format!(" --effort {}", quote_arg(e)));
     }
     adapter.build_invocation(session_id, projects_dir, &flags, initial_prompt)
 }
@@ -849,6 +875,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         );
         assert!(script.contains("export CONDUIT_SESSION_ID='sid-1' CONDUIT_HOOK_PORT=7777"));
         assert!(script.contains("claude --session-id 'sid-1' || claude"));
@@ -871,6 +899,8 @@ mod tests {
             Some("Be the conductor."), // system_prompt
             None,                      // initial_prompt
             None,                      // projects_dir
+            None,                      // model
+            None,                      // effort
         );
         assert!(script.contains("--settings '/cfg/hooks.json'"), "{script}");
         assert!(script.contains("--mcp-config '/cfg/mcp.json'"), "{script}");
@@ -895,6 +925,8 @@ mod tests {
             None,
             None,
             Some("implement the parser"),
+            None,
+            None,
             None,
         );
         assert!(
@@ -963,6 +995,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         );
         assert_eq!(script, format!("claude --session-id {ID} || claude"));
         assert!(!script.contains("cd "));
@@ -981,6 +1015,8 @@ mod tests {
             Some("Be the conductor."),
             None,
             None,
+            None,
+            None,
         );
         assert!(
             script.contains("--settings \"C:\\cfg dir\\hooks.json\""),
@@ -990,5 +1026,47 @@ mod tests {
             script.contains("--append-system-prompt \"Be the conductor.\""),
             "{script}"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn build_script_appends_model_and_effort_flags() {
+        let adapter = crate::agent::adapter_for(crate::agent::AgentId::Claude);
+        let script = build_script(
+            &*adapter,
+            "sid-1",
+            8423,
+            "/repo",
+            "/bin/zsh",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("claude-opus-4-8"),
+            Some("high"),
+        );
+        assert!(script.contains("--model claude-opus-4-8"), "{script}");
+        assert!(script.contains("--effort high"), "{script}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_script_win_appends_model_and_effort_flags() {
+        let script = build_script_win(
+            &*crate::agent::adapter_for(crate::agent::AgentId::Claude),
+            "sid-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("claude-opus-4-8"),
+            Some("high"),
+        );
+        assert!(script.contains("--model claude-opus-4-8"), "{script}");
+        assert!(script.contains("--effort high"), "{script}");
     }
 }

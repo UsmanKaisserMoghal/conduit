@@ -653,6 +653,46 @@ pub fn inject_fleet_mcp(
     }
 }
 
+/// SPEC-B, §7.5: pinned model IDs per (agent, model_tier), not aliases -- aliases drift.
+/// `tier` is `"cheap"` | `"standard"` | `"hard"`. `None` for an unrecognized tier/agent
+/// pair, or for a case the design deliberately leaves unpinned (OpenCode's "cheap" means
+/// "route to the user's configured local model or a Zen free tier" -- a DIFFERENT
+/// mechanism, `build_opencode_config`/`OpenCodeSettings`, not a fixed model id string) --
+/// callers keep the CLI's own default rather than guessing in either case.
+pub fn model_for_tier(agent: AgentId, tier: &str) -> Option<&'static str> {
+    match (agent, tier) {
+        (AgentId::Claude, "cheap") => Some("claude-haiku-4-5-20251001"),
+        (AgentId::Claude, "standard") => Some("claude-sonnet-5"),
+        (AgentId::Claude, "hard") => Some("claude-opus-4-8"),
+        (AgentId::OpenCode, "standard") => Some("anthropic/claude-sonnet-5"),
+        (AgentId::OpenCode, "hard") => Some("anthropic/claude-opus-4-8"),
+        (AgentId::Codex, "cheap") => Some("gpt-5-mini"),
+        (AgentId::Codex, "standard") => Some("codex-mini-latest"),
+        (AgentId::Codex, "hard") => Some("gpt-5.5"),
+        // Gemini 3 Flash beats Gemini 3 Pro on SWE-bench Verified (78% vs 76.2%) -- the
+        // cheaper model is the better agentic-coding choice, so "hard" is the only tier
+        // that reaches Pro; never default to Pro for cost "safety."
+        (AgentId::Gemini, "cheap") | (AgentId::Antigravity, "cheap") => Some("gemini-3-flash"),
+        (AgentId::Gemini, "standard") | (AgentId::Antigravity, "standard") => {
+            Some("gemini-3.5-flash")
+        }
+        (AgentId::Gemini, "hard") | (AgentId::Antigravity, "hard") => Some("gemini-3.1-pro"),
+        _ => None,
+    }
+}
+
+/// SPEC-B, §7.2: `xhigh` is Opus-only. On any tier other than `"hard"` (Claude's Opus
+/// tier), the API silently falls back to `"high"` anyway -- wasting the intent and
+/// desyncing what Conduit recorded from what actually happened. Clamp here instead, so
+/// the two always agree. `effort` values other than `"xhigh"` pass through unchanged.
+pub fn clamp_effort<'a>(effort: &'a str, model_tier: Option<&str>) -> &'a str {
+    if effort == "xhigh" && model_tier != Some("hard") {
+        "high"
+    } else {
+        effort
+    }
+}
+
 /// Resolve the adapter for an agent id.
 pub fn adapter_for(agent: AgentId) -> Box<dyn ProviderAdapter> {
     match agent {
@@ -1191,6 +1231,74 @@ mod tests {
         let base = build_opencode_config(&oc_settings(), Some("secret-key"), true);
         let merged = inject_fleet_mcp(base, 8480, "cond-3");
         assert_eq!(merged.api_key.as_deref(), Some("secret-key"));
+    }
+
+    #[test]
+    fn model_tier_cheap_maps_to_haiku() {
+        assert_eq!(
+            model_for_tier(AgentId::Claude, "cheap"),
+            Some("claude-haiku-4-5-20251001")
+        );
+    }
+
+    #[test]
+    fn model_tier_hard_maps_to_opus() {
+        assert_eq!(
+            model_for_tier(AgentId::Claude, "hard"),
+            Some("claude-opus-4-8")
+        );
+    }
+
+    #[test]
+    fn model_tier_bulk_opencode_has_no_fixed_id_by_design() {
+        // "cheap" for OpenCode means "route to the local/Zen-free model already
+        // configured" -- a different mechanism, not a fixed model id.
+        assert_eq!(model_for_tier(AgentId::OpenCode, "cheap"), None);
+        assert_eq!(
+            model_for_tier(AgentId::OpenCode, "standard"),
+            Some("anthropic/claude-sonnet-5")
+        );
+    }
+
+    #[test]
+    fn model_tier_maps_every_pinned_adapter_column() {
+        assert_eq!(model_for_tier(AgentId::Codex, "cheap"), Some("gpt-5-mini"));
+        assert_eq!(model_for_tier(AgentId::Codex, "hard"), Some("gpt-5.5"));
+        assert_eq!(
+            model_for_tier(AgentId::Gemini, "cheap"),
+            Some("gemini-3-flash")
+        );
+        assert_eq!(
+            model_for_tier(AgentId::Gemini, "hard"),
+            Some("gemini-3.1-pro")
+        );
+        assert_eq!(
+            model_for_tier(AgentId::Antigravity, "cheap"),
+            Some("gemini-3-flash")
+        );
+    }
+
+    #[test]
+    fn model_tier_unrecognized_tier_or_agent_is_none() {
+        assert_eq!(model_for_tier(AgentId::Claude, "ultra"), None);
+    }
+
+    #[test]
+    fn effort_xhigh_clamped_to_high_on_non_hard_tier() {
+        assert_eq!(clamp_effort("xhigh", Some("standard")), "high");
+        assert_eq!(clamp_effort("xhigh", None), "high");
+    }
+
+    #[test]
+    fn effort_xhigh_passes_through_on_hard_tier() {
+        assert_eq!(clamp_effort("xhigh", Some("hard")), "xhigh");
+    }
+
+    #[test]
+    fn effort_non_xhigh_values_are_never_clamped() {
+        for e in ["low", "medium", "high", "max"] {
+            assert_eq!(clamp_effort(e, Some("cheap")), e);
+        }
     }
 
     #[test]

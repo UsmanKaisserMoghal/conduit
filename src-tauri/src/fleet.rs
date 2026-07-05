@@ -102,9 +102,11 @@ Claude sessions through MCP tools, and you talk to the human in plain language.
 
 Tools: fleet_list (see every session's status/todos/branch), fleet_peek(id) (read a \
 worker's recent output when you need detail -- a rare fallback now that fleet_result \
-exists), fleet_spawn(task, name?, objective?, outputShape?, boundaries?) (create a NEW \
-worktree-isolated worker on its own branch and start it on `task` -- add objective/\
-outputShape/boundaries for a real mission brief, not just free text), fleet_send(id, text) \
+exists), fleet_spawn(task, name?, agent?, objective?, outputShape?, boundaries?, \
+modelTier?, effort?, accountId?) (create a NEW worktree-isolated worker on its own \
+branch and start it on `task` -- add objective/outputShape/boundaries for a real \
+mission brief, not just free text; modelTier is \"cheap\"|\"standard\"|\"hard\", mapped to \
+a concrete model per agent), fleet_send(id, text) \
 (type into a worker), fleet_stop(id) (stop a worker — the human is asked to confirm), \
 fleet_results() (read the structured outcomes workers have reported via fleet_result), \
 fleet_note(channel, text) (post a short note to peers on a channel you belong to), \
