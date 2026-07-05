@@ -215,20 +215,13 @@ fn fetch_plan(token: Option<String>) -> (Option<Vec<PlanWindow>>, String) {
     }
 }
 
-/// Read the Claude Code OAuth access token from the macOS login Keychain.
-/// `-w` prints only the secret (a JSON blob). This triggers the macOS allow
-/// prompt; it runs only on explicit user action (the "Connect plan usage" button).
-fn read_keychain_token() -> Option<String> {
-    let out = Command::new("security")
-        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
+/// Extract the Claude Code OAuth access token from the credentials blob, wherever it
+/// came from (macOS Keychain secret, or the Windows plain-file store below). Pure, so
+/// it's testable without touching the Keychain/filesystem. The blob is JSON like
+/// `{"claudeAiOauth":{"accessToken":"...", ...}}`; falls back to a bare token string for
+/// older/other formats.
+fn parse_oauth_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    // The blob is JSON like {"claudeAiOauth":{"accessToken":"...", ...}}.
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
         if let Some(tok) = v
             .get("claudeAiOauth")
@@ -238,7 +231,6 @@ fn read_keychain_token() -> Option<String> {
             return Some(tok.to_string());
         }
     }
-    // Fallback: some versions may store the bare token string.
     if trimmed.starts_with("sk-") || trimmed.starts_with("eyJ") {
         Some(trimmed.to_string())
     } else {
@@ -246,15 +238,51 @@ fn read_keychain_token() -> Option<String> {
     }
 }
 
-/// Tauri command: connect plan usage. Reads the Keychain token (macOS prompt),
-/// caches it in memory, and returns whether a live plan fetch then succeeded.
+/// Read the Claude Code OAuth access token from the macOS login Keychain.
+/// `-w` prints only the secret (a JSON blob). This triggers the macOS allow
+/// prompt; it runs only on explicit user action (the "Connect plan usage" button).
+#[cfg(target_os = "macos")]
+fn read_oauth_token() -> Option<String> {
+    let out = Command::new("security")
+        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_oauth_token(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Read the Claude Code OAuth access token from its plain-file store on Windows.
+/// **Verified against a real file on this dev machine (2026-07-05):**
+/// `~/.claude/.credentials.json` exists with exactly the same top-level shape the macOS
+/// Keychain blob has (`{"claudeAiOauth": {"accessToken": ..., "refreshToken": ...,
+/// "expiresAt": ..., "scopes": [...], ...}, "organizationUuid": ...}`), confirmed by
+/// reading the real file's key structure (never its values). No Windows Credential
+/// Manager / DPAPI involved -- Claude Code itself stores this as a plain JSON file here,
+/// so `parse_oauth_token` is shared unmodified. No prompt/elevation needed to read it.
+#[cfg(windows)]
+fn read_oauth_token() -> Option<String> {
+    let path = dirs::home_dir()?.join(".claude").join(".credentials.json");
+    parse_oauth_token(&std::fs::read_to_string(path).ok()?)
+}
+
+/// No known credential-store integration on other platforms yet.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn read_oauth_token() -> Option<String> {
+    None
+}
+
+/// Tauri command: connect plan usage. Reads the OAuth token from wherever this platform
+/// stores it (macOS Keychain prompt, or the Windows plain-file store), caches it in
+/// memory, and returns whether a live plan fetch then succeeded.
 #[tauri::command]
 pub async fn connect_claude_plan_usage(
     auth: tauri::State<'_, std::sync::Arc<ClaudeAuth>>,
 ) -> Result<bool, String> {
     let auth = auth.inner().clone();
     let ok = tauri::async_runtime::spawn_blocking(move || {
-        let token = match read_keychain_token() {
+        let token = match read_oauth_token() {
             Some(t) => t,
             None => return false,
         };
@@ -293,6 +321,45 @@ mod tests {
         assert_eq!(u.total_tokens, 1_230_000);
         assert_eq!(u.messages, 320);
         assert_eq!(u.sessions, 14);
+    }
+
+    #[test]
+    fn parse_oauth_token_extracts_from_claude_ai_oauth_shape() {
+        // Shape verified against a real ~/.claude/.credentials.json on Windows
+        // (2026-07-05) -- values here are synthetic, never the real token.
+        let body = r#"{
+          "claudeAiOauth": {
+            "accessToken": "sk-ant-oat-FAKE-TOKEN-FOR-TESTS-ONLY",
+            "refreshToken": "sk-ant-ort-FAKE-REFRESH-FOR-TESTS-ONLY",
+            "expiresAt": 1234567890,
+            "scopes": ["user:inference", "user:profile"],
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_20x"
+          },
+          "organizationUuid": "00000000-0000-0000-0000-000000000000"
+        }"#;
+        assert_eq!(
+            parse_oauth_token(body).as_deref(),
+            Some("sk-ant-oat-FAKE-TOKEN-FOR-TESTS-ONLY")
+        );
+    }
+
+    #[test]
+    fn parse_oauth_token_falls_back_to_bare_token_string() {
+        assert_eq!(
+            parse_oauth_token(" sk-ant-bare-fake-token \n").as_deref(),
+            Some("sk-ant-bare-fake-token")
+        );
+        assert_eq!(
+            parse_oauth_token("eyJhbGciOiJIUzI1NiJ9.fake.jwt").as_deref(),
+            Some("eyJhbGciOiJIUzI1NiJ9.fake.jwt")
+        );
+    }
+
+    #[test]
+    fn parse_oauth_token_none_on_unrecognized_shape() {
+        assert!(parse_oauth_token("{}").is_none());
+        assert!(parse_oauth_token("not json, not a token").is_none());
     }
 
     #[test]

@@ -850,12 +850,29 @@ inline with the code.
 
 ---
 
-## Phase X — Windows subscription-token path
+## Phase X — Windows subscription-token path — ✅ DONE (2026-07-05)
 
-Unchanged from baseline (`~/.claude/.credentials.json` / Credential Manager
-path for `read_keychain_token`'s Windows equivalent) — can run in parallel with
-Phases 2-4 since it only touches `claude_usage.rs`'s token-fetch, not the
-adapter/mailbox work. Execute per baseline plan, pulled forward.
+**Verified against a REAL file on this dev machine, not guessed:**
+`~/.claude/.credentials.json` exists on this Windows box with exactly the
+top-level shape the design predicted and the macOS Keychain blob already has
+-- `{"claudeAiOauth": {"accessToken", "refreshToken", "expiresAt", "scopes",
+"subscriptionType", "rateLimitTier"}, "organizationUuid"}` -- confirmed by
+reading the file's key structure with every value redacted (never printed a
+real token). No Windows Credential Manager / DPAPI needed: Claude Code itself
+stores this as a plain JSON file, readable with no prompt or elevation.
+
+Refactored `read_keychain_token` into a shared, pure `parse_oauth_token(raw)`
+(now unit-tested against a synthetic fixture matching the real shape) plus
+two platform-gated readers -- `read_oauth_token()` for macOS (Keychain
+shell-out, unchanged mechanism) and Windows (plain-file read, new) -- so both
+platforms share the exact same JSON-parsing logic.
+
+**No frontend change needed:** the "Connect plan usage" button
+(`ClaudeUsagePanel.tsx` → `store.ts`'s `connectPlanUsage` →
+`connect_claude_plan_usage`) was already platform-unconditional; it just
+silently returned `false` on Windows before (no `security` binary to shell
+out to). It should now actually work here -- **not yet confirmed by launching
+the app**, flagged for the final verification pass.
 
 ---
 
