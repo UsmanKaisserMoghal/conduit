@@ -881,7 +881,10 @@ mod tests {
     use super::*;
 
     impl Store {
-        fn for_test(dir: &std::path::Path) -> Self {
+        /// Test-only constructor bypassing `data_dir()`/disk I/O. `pub(crate)` so other
+        /// modules' `#[cfg(test)]` code (e.g. `fleet_mcp.rs`'s SPEC-0 regression tests) can
+        /// build a real `Store` without touching the user's actual state.json.
+        pub(crate) fn for_test(dir: &std::path::Path) -> Self {
             Store {
                 projects: Mutex::new(Vec::new()),
                 accounts: Mutex::new(Vec::new()),

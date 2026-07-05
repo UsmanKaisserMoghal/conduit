@@ -34,7 +34,7 @@ the subscription meter cannot connect there today).
 
 ---
 
-## Phase 0 — SPEC-0: close the cross-project leak
+## Phase 0 — SPEC-0: close the cross-project leak — ✅ DONE (2026-07-05)
 
 **Change.** In `fleet_mcp.rs`, both `fleet_peek` (124–150) and `fleet_send`
 (195–228): resolve the target id against
@@ -43,14 +43,25 @@ the subscription meter cannot connect there today).
 (under `private_mode`) layered on top. Mirror the pattern `fleet_stop` already
 uses at 241–245.
 
-**Tests (Rust, `#[cfg(test)]`).**
-- `fleet_peek` on an id not in the conductor's project snapshot → `session-not-found`.
-- `fleet_send` likewise.
-- With `private_mode` on: a siloed in-project target still denied via `can_read`.
-- Regression: a legitimate in-project worker still peeks/sends.
+**Implemented as:** a new `resolve_pair(store, conductor_id, target_id)` helper
+in `fleet_mcp.rs` that resolves both caller and target against the caller's own
+`fleet_snapshot`, deny-by-default (`session-not-found` on any foreign/unknown
+id). Both `fleet_peek` and `fleet_send` call it before touching `ctx.pty`, with
+`can_read`/`can_inject` layered on top exactly as before. Extracted as a pure
+function (no `Ctx`/`AppHandle` needed) so it's directly unit-testable —
+`Store::for_test` was widened to `pub(crate)` for this.
+
+**Tests (Rust, `#[cfg(test)]`).** — all passing:
+- [x] `resolve_pair_rejects_id_from_a_foreign_project` — `fleet_peek`/`fleet_send`'s shared gate on an id not in the conductor's project snapshot → `session-not-found`.
+- [x] `resolve_pair_rejects_a_completely_unknown_id`.
+- [x] `private_mode_still_denies_a_siloed_in_project_target_via_can_read` — membership resolves (same project) but the `can_read` overlay still denies.
+- [x] `resolve_pair_allows_a_legitimate_in_project_worker` — regression guard.
 
 **Verify manually.** Two projects, a running session in each; Conductor in A can
 no longer peek/send B's session id. Ship as a security fix, no other coupling.
+**Not yet done by the implementing agent** — requires a live two-project desktop
+session; flagged for the human to confirm before merge (see CLAUDE.md: don't
+PR/push until personally tested).
 
 ---
 

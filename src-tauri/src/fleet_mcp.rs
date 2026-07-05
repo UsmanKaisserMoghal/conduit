@@ -86,6 +86,36 @@ fn role_str(r: SessionRole) -> &'static str {
     }
 }
 
+/// SPEC-0: resolve both the caller and a target session against the CALLER'S OWN
+/// project snapshot, deny-by-default. A target id absent from that snapshot -- because
+/// it belongs to another project, or doesn't exist at all -- returns `session-not-found`
+/// unconditionally, independent of private mode. This must run, and must be checked,
+/// BEFORE any `ctx.pty` call: the prior bug let a foreign-project id skip the gate
+/// entirely (the `if let (Some, Some)` guard silently no-op'd on a missing target
+/// instead of denying), in every mode, including private-mode-on.
+fn resolve_pair(
+    store: &Store,
+    conductor_id: &str,
+    target_id: &str,
+) -> Result<(crate::store::Session, crate::store::Session), String> {
+    let snap = store
+        .fleet_snapshot(conductor_id)
+        .ok_or("conductor-not-found")?;
+    let caller = snap
+        .sessions
+        .iter()
+        .find(|s| s.id == conductor_id)
+        .cloned()
+        .ok_or("conductor-not-found")?;
+    let target = snap
+        .sessions
+        .iter()
+        .find(|s| s.id == target_id)
+        .cloned()
+        .ok_or("session-not-found")?;
+    Ok((caller, target))
+}
+
 /// Run one tool. Ok(text) becomes MCP text content; Err(text) becomes an isError result.
 fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> {
     match name {
@@ -126,23 +156,17 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or("missing id")?;
-            // Trust-boundary READ gate (the primary silo). Under private mode the orchestrator
-            // may not read a siloed session (or one above its clearance). Prevent-by-construction:
-            // because the Conductor never receives the bytes, it cannot forward them into a cloud
-            // worker -- the guarantee never relies on the soft persona rule.
-            if ctx.store.is_private_mode() {
-                if let Some(snap) = ctx.store.fleet_snapshot(&ctx.conductor_id) {
-                    let caller = snap.sessions.iter().find(|s| s.id == ctx.conductor_id);
-                    let target = snap.sessions.iter().find(|s| s.id == id);
-                    if let (Some(c), Some(t)) = (caller, target) {
-                        if !crate::store::can_read(c, t) {
-                            return Err(
-                                "access-denied: this session is siloed or above your clearance"
-                                    .into(),
-                            );
-                        }
-                    }
-                }
+            // SPEC-0: deny-by-default membership check, unconditional (not just under
+            // private mode) and BEFORE any `ctx.pty` call -- a foreign-project or unknown
+            // id is rejected here, full stop.
+            let (caller, target) = resolve_pair(&ctx.store, &ctx.conductor_id, id)?;
+            // Trust-boundary READ gate (the primary silo), layered on top. Under private mode
+            // the orchestrator may not read a siloed session (or one above its clearance).
+            // Prevent-by-construction: because the Conductor never receives the bytes, it
+            // cannot forward them into a cloud worker -- the guarantee never relies on the
+            // soft persona rule.
+            if ctx.store.is_private_mode() && !crate::store::can_read(&caller, &target) {
+                return Err("access-denied: this session is siloed or above your clearance".into());
             }
             ctx.pty
                 .recent_output(id, PEEK_BYTES)
@@ -204,21 +228,14 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
             if id == ctx.conductor_id {
                 return Err("cannot-target-self".into());
             }
-            // Trust-boundary INJECT gate. Phase 1 only reasserts the self-block; Phase 3 will
-            // extend can_inject with channel/clearance rules. Kept here as the single enforcement
-            // point so injection policy has one home.
-            if ctx.store.is_private_mode() {
-                if let Some(snap) = ctx.store.fleet_snapshot(&ctx.conductor_id) {
-                    let caller = snap.sessions.iter().find(|s| s.id == ctx.conductor_id);
-                    let target = snap.sessions.iter().find(|s| s.id == id);
-                    if let (Some(c), Some(t)) = (caller, target) {
-                        if !crate::store::can_inject(c, t) {
-                            return Err(
-                                "access-denied: injection blocked by the sharing policy".into()
-                            );
-                        }
-                    }
-                }
+            // SPEC-0: deny-by-default membership check, unconditional and BEFORE any
+            // `ctx.pty` call -- see `resolve_pair` and the `fleet_peek` arm above.
+            let (caller, target) = resolve_pair(&ctx.store, &ctx.conductor_id, id)?;
+            // Trust-boundary INJECT gate, layered on top. Phase 1 only reasserts the
+            // self-block; Phase 3 will extend can_inject with channel/clearance rules. Kept
+            // here as the single enforcement point so injection policy has one home.
+            if ctx.store.is_private_mode() && !crate::store::can_inject(&caller, &target) {
+                return Err("access-denied: injection blocked by the sharing policy".into());
             }
             // Trailing CR submits the prompt, as if typed by a human.
             ctx.pty
@@ -426,5 +443,132 @@ mod tests {
             Some("abc-123")
         );
         assert_eq!(query_param("/mcp", "conductor"), None);
+    }
+
+    // ---- SPEC-0: cross-project peek/send leak ----
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "conduit_fleet_mcp_test_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_pair_rejects_id_from_a_foreign_project() {
+        let store = Store::for_test(&temp_dir("foreign"));
+        let proj_a = store.add_project("/repo-a".into());
+        let proj_b = store.add_project("/repo-b".into());
+        let conductor_a = store
+            .add_session(
+                &proj_a.id,
+                "Conductor A".into(),
+                false,
+                crate::agent::AgentId::Claude,
+                SessionRole::Conductor,
+            )
+            .unwrap();
+        let worker_b = store
+            .add_session(
+                &proj_b.id,
+                "Worker B".into(),
+                false,
+                crate::agent::AgentId::Claude,
+                SessionRole::Worker,
+            )
+            .unwrap();
+
+        let err = resolve_pair(&store, &conductor_a.id, &worker_b.id).unwrap_err();
+        assert_eq!(err, "session-not-found");
+    }
+
+    #[test]
+    fn resolve_pair_rejects_a_completely_unknown_id() {
+        let store = Store::for_test(&temp_dir("unknown"));
+        let proj = store.add_project("/repo".into());
+        let conductor = store
+            .add_session(
+                &proj.id,
+                "Conductor".into(),
+                false,
+                crate::agent::AgentId::Claude,
+                SessionRole::Conductor,
+            )
+            .unwrap();
+
+        let err = resolve_pair(&store, &conductor.id, "totally-made-up-id").unwrap_err();
+        assert_eq!(err, "session-not-found");
+    }
+
+    #[test]
+    fn resolve_pair_allows_a_legitimate_in_project_worker() {
+        let store = Store::for_test(&temp_dir("legit"));
+        let proj = store.add_project("/repo".into());
+        let conductor = store
+            .add_session(
+                &proj.id,
+                "Conductor".into(),
+                false,
+                crate::agent::AgentId::Claude,
+                SessionRole::Conductor,
+            )
+            .unwrap();
+        let worker = store
+            .add_session(
+                &proj.id,
+                "Worker".into(),
+                true,
+                crate::agent::AgentId::Claude,
+                SessionRole::Worker,
+            )
+            .unwrap();
+
+        let (caller, target) = resolve_pair(&store, &conductor.id, &worker.id).unwrap();
+        assert_eq!(caller.id, conductor.id);
+        assert_eq!(target.id, worker.id);
+    }
+
+    #[test]
+    fn private_mode_still_denies_a_siloed_in_project_target_via_can_read() {
+        let store = Store::for_test(&temp_dir("siloed"));
+        store.set_trust_settings(crate::store::TrustSettings { private_mode: true });
+        let proj = store.add_project("/repo".into());
+        let conductor = store
+            .add_session(
+                &proj.id,
+                "Conductor".into(),
+                false,
+                crate::agent::AgentId::Claude,
+                SessionRole::Conductor,
+            )
+            .unwrap();
+        let worker = store
+            .add_session(
+                &proj.id,
+                "Siloed Worker".into(),
+                false,
+                crate::agent::AgentId::OpenCode,
+                SessionRole::Worker,
+            )
+            .unwrap();
+        store.set_session_trust(
+            &worker.id,
+            crate::store::SessionTrust {
+                silo: true,
+                ..Default::default()
+            },
+        );
+
+        // Membership resolves fine (same project) -- SPEC-0 alone would allow this --
+        // but the private-mode can_read overlay must still deny it.
+        let (caller, target) = resolve_pair(&store, &conductor.id, &worker.id).unwrap();
+        assert!(store.is_private_mode());
+        assert!(
+            !crate::store::can_read(&caller, &target),
+            "a siloed worker's output must never be readable, even in-project"
+        );
     }
 }
