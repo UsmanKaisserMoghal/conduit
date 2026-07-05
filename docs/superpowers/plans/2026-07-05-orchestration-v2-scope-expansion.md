@@ -746,11 +746,37 @@ opted into the mailbox via `channels`) simply has none to surface.
 
 ---
 
-## Phase 8 — SPEC-G: usage meter, per-adapter honesty
+## Phase 8 — SPEC-G: usage meter, per-adapter honesty — ⚠️ PARSER LAYER DONE, WIRING + FRONTEND DEFERRED (2026-07-05)
 
 **Depends on:** Phase 3 (Codex per-session dirs must exist to parse) and Phase 4G
 (Gemini `--session-summary` path — if Gemini shipped; if it was blocked as EOL,
 Gemini simply renders "unmetered" and its parser task 5 below is skipped).
+
+**Scope decision, made deliberately, not by running out of steam:** tasks 1-3
+and 5-6 (the parsers themselves) are done and fully tested against fixtures.
+Tasks 4 (Codex file discovery), 7 (`store.ts` reshape), and 8 (bottom-bar UI)
+are **NOT done** in this pass. Reasons, concretely:
+- Task 4 needs Codex's rollout-file↔session-id join key, which the (unrun)
+  Phase 3 spike was supposed to confirm empirically. Guessing it risks
+  silently tallying the WRONG session's tokens — worse than today's honest
+  "unmetered" gap. OpenCode has the same problem for a different reason:
+  `OpenCodeAdapter::build_invocation` never passes it Conduit's `session_id`
+  ("opencode generates its own session ids, so there is no caller-pinned
+  resume"), so there is no direct way to find *which*
+  `storage/message/{sessionID}/` belongs to a given Conduit session either.
+- Tasks 7-8 are frontend/UI work. Per this repo's own testing reality
+  (CLAUDE.md: "the frontend has no test runner... verify UI changes... by
+  launching the app") and this session's working rule (verify UI in a
+  browser before calling it done, never claim success from a typecheck
+  alone), reshaping the ALREADY-SHIPPED `claudeUsage` global into a
+  five-adapter map is exactly the kind of change that could silently break
+  the existing Claude usage panel if pushed through without live iteration.
+  Deferred to the final verification pass, where the dev server is actually
+  running and any frontend change here gets exercised for real rather than
+  hoped correct.
+
+See `usage_tally.rs`'s own module doc comment for the exact reasoning above,
+inline with the code.
 
 ### Task checklist
 
@@ -791,35 +817,36 @@ Gemini simply renders "unmetered" and its parser task 5 below is skipped).
    segment per active agent/account; reuse the existing `Meter` component
    (`ClaudeUsagePanel.tsx:23` per baseline grounding).
 
-### Rust unit tests (exact names/assertions)
+### Rust unit tests (exact names/assertions) — ✅ all implemented and passing (in `usage_tally.rs`, not `claude_usage.rs` — kept the parsers in one adapter-agnostic module rather than a Claude-specific one)
 
-- `transcript::parse_line_captures_usage_kind_on_assistant_lines` — a fixture
-  JSONL line with `message.usage.{input_tokens,output_tokens}` and
-  `message.model`, assert the new `"usage"` kind item appears with correct
-  fields, and the existing bubble/event items for the same line are
-  unaffected (regression on `skips_tool_result_and_meta_lines`-style tests,
-  `transcript.rs:114-122`).
-- `claude_usage::parse_codex_rollout_takes_last_cumulative_snapshot` (design doc §4.2).
-- `claude_usage::parse_codex_rollout_returns_none_when_no_token_count_events`.
-- `claude_usage::parse_gemini_session_summary_sums_across_models`.
-- `claude_usage::parse_opencode_session_messages_sums_per_message_tokens`.
-- `claude_usage::parse_opencode_session_messages_returns_none_on_empty_dir`.
+- `transcript::parse_line_captures_usage_kind_on_assistant_lines` — ✅.
+- `usage_tally::parse_codex_rollout_takes_last_cumulative_snapshot` — ✅ (design doc §4.2).
+- `usage_tally::parse_codex_rollout_returns_none_when_no_token_count_events` — ✅.
+- `usage_tally::parse_gemini_session_summary_sums_across_models` — ✅.
+- `usage_tally::parse_gemini_session_summary_returns_none_on_bad_shape` — ✅ (extra).
+- `usage_tally::parse_opencode_session_messages_sums_per_message_tokens` — ✅.
+- `usage_tally::parse_opencode_session_messages_returns_none_on_empty_dir` — ✅.
+- `usage_tally::parse_opencode_session_messages_returns_none_on_missing_dir` — ✅ (extra).
 
 ### Acceptance criteria (definition of done)
 
-- [ ] All five adapters render a usage row: Claude (window % + token count),
-      Codex/Gemini (token count when parseable, "unmetered" fallback tested),
-      OpenCode ("$0" for local-model sessions, token count otherwise),
-      Antigravity ("unmetered", unconditionally).
-- [ ] No row ever shows a fabricated number — every "unmetered"/"$0" path is
-      covered by a test asserting the absence of a numeric tally, not just the
-      presence of a label.
-- [ ] Roll-ups never aggregate across projects (existing baseline requirement,
-      re-verified against the new per-adapter sources).
-- [ ] **§7.6:** the Claude usage row breaks out cache-read vs fresh input tokens
-      (test on a fixture with `cache_read_input_tokens > 0`) — the human can see
-      prompt caching working; no fabricated cache number when the field is absent.
-- [ ] `cargo test`, `pnpm exec tsc --noEmit`, `pnpm build` all green.
+- [ ] All five adapters render a usage row — **NOT DONE, no frontend/UI work
+      this pass** (see the phase-level note above).
+- [x] No row ever shows a fabricated number at the PARSER level — every
+      `TallySource::Unmetered` path is covered by a test asserting `None`/no
+      numeric tally is returned, not just a label (`*_returns_none_*` tests
+      above). Whether this holds end-to-end depends on the deferred wiring.
+- [ ] Roll-ups never aggregate across projects — **N/A, no roll-up code exists
+      yet** (that's `store.ts`'s job, deferred).
+- [x] **§7.6:** the Claude usage capture breaks out cache-read vs fresh input
+      tokens (`parse_line_captures_usage_kind_on_assistant_lines` asserts
+      `cacheReadTokens`/`cacheCreationTokens` on a fixture with both > 0); no
+      fabricated cache number when absent (`skips_tool_result_and_meta_lines`
+      and `parse_line_has_no_usage_item_when_message_usage_is_absent` cover
+      the negative case).
+- [x] `cargo test` green (218 passing). `pnpm exec tsc --noEmit` green (no
+      frontend files touched this phase). `pnpm build` **not run this
+      phase** — deferred to final verification.
 
 ---
 

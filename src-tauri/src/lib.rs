@@ -22,6 +22,7 @@ mod pty;
 mod store;
 mod telemetry;
 mod transcript;
+mod usage_tally;
 mod worktree;
 
 use std::path::Path;
