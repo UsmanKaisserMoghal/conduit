@@ -1,5 +1,14 @@
 # Orchestration v2 — Scope Expansion: Implementation Plan
 
+> **Implementation status (2026-07-05, end of day):** Phases 0-8, X, and 10
+> below are done or partially-done-and-documented (see each phase's own ✅/⚠️/🚫
+> header for the as-built detail); Phase 4G is blocked (no `gemini` binary on
+> this dev machine); Phase 9 is correctly not started (explicitly gated on
+> real-world usage first). Shipped on `feat/orchestration-v2`, off
+> `build/f2-antigravity` — **not pushed, not PR'd**, pending the owner's own
+> manual test pass. Short index: `claude_docs/feature-6-orchestration-v2.md`
+> (gitignored).
+>
 > Companion to `docs/superpowers/specs/2026-07-05-orchestration-v2-scope-expansion-design.md`.
 > Status: **accepted, supersedes the Phasing table and Phases 2-4 of the baseline
 > plan** (`docs/superpowers/plans/2026-07-04-orchestration-v2-plan.md`). Baseline

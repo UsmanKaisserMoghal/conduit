@@ -1,7 +1,7 @@
 # Orchestration v2 — Implementation Plan
 
 > Companion to `docs/superpowers/specs/2026-07-04-orchestration-v2-design.md`.
-> Status: **proposal**. Date: 2026-07-04. Not started.
+> Status: **proposal**. Date: 2026-07-04.
 > Each phase ships standalone value; the security fix lands first. Line numbers
 > are anchors as of this date — verify against the tree before editing.
 >
@@ -17,6 +17,16 @@
 > `docs/superpowers/specs/2026-07-05-orchestration-v2-scope-expansion-design.md`.
 > Do not implement this doc's Phase 2/3/4 sections (Codex/Gemini/Antigravity
 > deferred, mailbox deferred) — they reflect the superseded recommendation.
+>
+> **2026-07-05 implementation update (later same day):** Phase 0 and Phase 1
+> below both shipped — ✅ DONE, see their section headers for the as-built
+> detail — on `feat/orchestration-v2` (off `build/f2-antigravity`). Everything
+> from Phase 2 onward in *this* doc was correctly never implemented as written
+> here; the companion scope-expansion plan's own per-phase headers are the
+> as-built record for that work (0-8, X, 10 done/partial, Phase 4G blocked on
+> a missing `gemini` binary, Phase 9 correctly not started — gated on
+> real-world usage). The "Open decisions (owner)" section at the bottom of
+> this file is stale as of this same date — see the note added there.
 
 ## Phasing at a glance
 
@@ -268,6 +278,24 @@ no control transfer. This phase is where the "keep the mailbox" decision (design
   launching the dev app with `CONDUIT_DATA_DIR_NAME=ConduitTauri-dev`.
 
 ## Open decisions (owner)
+
+> **Resolved 2026-07-05 — stale below, kept for the historical record of what
+> was actually asked.** The owner's three locked-in decisions (all five
+> adapters, mailbox built in v1, shared-pool + per-session usage) are recorded
+> in `docs/superpowers/specs/2026-07-05-orchestration-v2-scope-expansion-design.md`
+> and implemented per the scope-expansion plan. Quick resolutions against the
+> original questions below: (1) mailbox — **kept, built in Phase 5**, not
+> deferred (owner overrode this doc's own "Rec: defer"); (2) heterogeneity —
+> **all five adapters**, tiered, not just Claude + OpenCode; (3) usage —
+> **shared pool + per-session token counts**, as recommended; (4) wake-on-stop
+> — implemented as a **visible injected line** in the Conductor's own PTY
+> (`[Conduit] worker <id> reported "<event>"...`), idle-gated and debounced,
+> not a silent queue — the opposite of this doc's own "Rec: queue + idle-gated
+> inject," though it kept the idle-gating half of that recommendation; (5) cost-mode
+> / budget units — **still genuinely open**: Phase 10 shipped the persona
+> treating remaining budget as an advisory signal without picking a concrete
+> unit, and explicitly deferred the human-confirm spawn threshold that would
+> have forced this decision (see the scope-expansion plan's Phase 10 section).
 
 1. Keep or defer the horizontal **mailbox** (SPEC-F)? *Rec: defer.*
 2. v1 heterogeneity = **Claude + OpenCode/local**, or all five adapters?
