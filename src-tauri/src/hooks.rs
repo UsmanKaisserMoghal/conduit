@@ -305,6 +305,39 @@ export const ConduitStatus = async () => ({
     TEMPLATE.replace("__PORT__", &port.to_string())
 }
 
+/// §7.4 research lever: write the mission's objective/outputShape/boundaries into the
+/// worktree's context file, so a Tier-2/3 worker (no MCP, no `fleet_result`) still gets a
+/// real brief. `AGENTS.md` for every adapter Codex/Gemini/OpenCode/Antigravity all read;
+/// Claude uses `CLAUDE.md` instead and ignores AGENTS.md -- but Claude's OWN worktree is
+/// created asynchronously by the `claude` process itself, after this point in `pty_spawn`,
+/// so there's no reliable synchronous window to inject into it here. This is therefore
+/// only called from the Conduit-driven worktree path (non-Claude adapters), where Rust
+/// itself calls `worktree::add` synchronously first and the directory is guaranteed to
+/// exist. Appends if the file already exists (e.g. inherited via the worktree), creates
+/// otherwise. Only ever called for a session with a real Mission record -- a manual
+/// session's context file is never touched.
+pub fn write_mission_context(worktree_path: &str, mission: &Value) {
+    let path = Path::new(worktree_path).join("AGENTS.md");
+    let objective = mission
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut block = format!("\n## Fleet mission\n\n**Objective:** {objective}\n");
+    if let Some(shape) = mission.get("outputShape").and_then(|v| v.as_str()) {
+        block.push_str(&format!("\n**Output shape:** {shape}\n"));
+    }
+    if let Some(b) = mission.get("boundaries").and_then(|v| v.as_str()) {
+        block.push_str(&format!("\n**Boundaries:** {b}\n"));
+    }
+
+    let mut content = fs::read_to_string(&path).unwrap_or_default();
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&block);
+    let _ = fs::write(&path, content);
+}
+
 /// Write the OpenCode status plugin into <dir>/<config_rel_path>. Conduit-owned file:
 /// re-install simply overwrites (idempotent). Creates parent dirs as needed.
 pub fn install_plugin(dir: &str, port: u16, profile: &PluginProfile) {
@@ -832,6 +865,52 @@ mod tests {
             "pretool mapping missing: {js}"
         );
         assert!(js.contains("chat.message"), "prompt mapping missing: {js}");
+    }
+
+    // ---- §7.4: AGENTS.md mission block ----
+
+    #[test]
+    fn write_mission_context_creates_agents_md_with_the_brief() {
+        let dir = fresh_test_dir("mission_new");
+        let mission = json!({
+            "objective": "implement rate limiting",
+            "outputShape": "a passing test suite",
+            "boundaries": "do not touch the auth module",
+        });
+        write_mission_context(dir.to_str().unwrap(), &mission);
+
+        let content = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+        assert!(content.contains("## Fleet mission"));
+        assert!(content.contains("implement rate limiting"));
+        assert!(content.contains("a passing test suite"));
+        assert!(content.contains("do not touch the auth module"));
+    }
+
+    #[test]
+    fn write_mission_context_appends_to_an_inherited_file() {
+        let dir = fresh_test_dir("mission_append");
+        fs::write(dir.join("AGENTS.md"), "# Project rules\n\nBe nice.\n").unwrap();
+
+        write_mission_context(dir.to_str().unwrap(), &json!({"objective": "do X"}));
+
+        let content = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+        assert!(
+            content.contains("# Project rules"),
+            "inherited content must survive"
+        );
+        assert!(content.contains("Be nice."));
+        assert!(content.contains("## Fleet mission"));
+        assert!(content.contains("do X"));
+    }
+
+    #[test]
+    fn write_mission_context_omits_optional_fields_when_absent() {
+        let dir = fresh_test_dir("mission_minimal");
+        write_mission_context(dir.to_str().unwrap(), &json!({"objective": "just this"}));
+        let content = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+        assert!(content.contains("just this"));
+        assert!(!content.contains("Output shape"));
+        assert!(!content.contains("Boundaries"));
     }
 
     #[test]

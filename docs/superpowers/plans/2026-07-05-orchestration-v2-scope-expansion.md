@@ -65,10 +65,41 @@
 
 ---
 
-## Phase 2 — SPEC-A Tier 1: OpenCode promoted, worktree infra built
+## Phase 2 — SPEC-A Tier 1: OpenCode promoted, worktree infra built — ✅ DONE (2026-07-05)
 
 **Depends on:** Phase 1 (SPEC-C's `Mission`/`Result` records must exist so a
 worker has something to seed from).
+
+**Environment note:** `opencode` 1.17.13 IS installed on this dev machine, so
+task 0a's spike below was run for real (not just implemented against the
+design's assumption) — see the code comment above `inject_fleet_mcp` in
+`agent.rs` for the exact evidence (a throwaway Python HTTP responder mirroring
+`fleet_mcp.rs`'s own protocol; `opencode mcp list` reported "✓ fleet
+connected" and the responder log shows the real `initialize` →
+`notifications/initialized` → `tools/list` handshake from opencode 1.17.13).
+`codex`/`gemini`/`agy` are NOT installed here — their phases (3/4/4G) are
+implemented per spec but their spikes are honestly flagged as unrun rather
+than fabricated; see those phases' notes below.
+
+**Deviation from the literal task order, for a real reachability bug:** SPEC-C
+(Phase 1) added `fleet_result`, but `pty_spawn` only ever attached the fleet
+MCP server to `role == "conductor"` — a fleet-spawned Claude WORKER had **no**
+MCP connection at all, so `fleet_result` was unreachable for the only
+spawnable agent that existed before this phase. Fixed in Phase 1's commit
+(not deferred here) by attaching the fleet MCP server to any worker with a
+Mission record, scoped to its own id, with a small `WORKER_BRIEF_SUFFIX`
+instead of the full persona.
+
+**Deviation on §7.4 (AGENTS.md/CLAUDE.md mission block), documented not
+silent:** implemented for the Conduit-driven worktree path only (Codex/Gemini/
+OpenCode/Antigravity — exactly Tier 2/3 + OpenCode, the audience the lever was
+designed for), writing `AGENTS.md` unconditionally rather than branching on
+Claude vs. everyone else. Reason: Claude creates its OWN worktree
+asynchronously inside the `claude` process, started by `pty.spawn` — by the
+time Rust could write `CLAUDE.md` into that directory synchronously, the
+directory may not exist yet for a first-time spawn (no reliable injection
+window). Claude workers already get the richer Tier-1 MCP channel (the Mission
+record + `fleet_result` + `WORKER_BRIEF_SUFFIX`) instead, so nothing is lost.
 
 ### Task checklist
 
@@ -147,15 +178,15 @@ worker has something to seed from).
 
 ### Acceptance criteria (definition of done)
 
-- [ ] A `Worker`-role caller's `fleet_spawn`/`fleet_send`/`fleet_stop`/`fleet_peek`/`fleet_list` calls are all rejected with `worker-role-cannot-orchestrate`; its `fleet_result` call still succeeds; a `Conductor`-role caller is unaffected by the new gate.
-- [ ] The OpenCode `"mcp"` key verification spike (task 0a) has been run against a real installed `opencode` and its result (pass/fail + version) is recorded in a code comment — this phase does not ship on an unverified assumption.
-- [ ] A `fleet_spawn` call with `agent: "opencode"` produces a session whose `Session.worktree_path` (computed by `add_session`, unchanged) is **physically created** by `worktree::add` before the PTY starts, and whose cwd is that path.
-- [ ] The spawned OpenCode worker's `OPENCODE_CONFIG_CONTENT` contains both the local-model provider config (if configured) **and** the `mcp.fleet` entry pointing at the correct `conductor=<id>` URL.
-- [ ] `cargo test --manifest-path src-tauri/Cargo.toml` passes, including all new tests above.
-- [ ] Manual verification (frontend has no test runner — CLAUDE.md convention): launch a project with `CONDUIT_DATA_DIR_NAME=ConduitTauri-dev`, spawn an OpenCode fleet worker from a live Conductor, confirm in the OpenCode session's own `/mcp` or tool list that a `conduit-fleet` server with `fleet_result` visible (but see next line) and NOT `fleet_spawn`/etc. is visible.
-- [ ] A **manual (non-fleet) OpenCode session** is unaffected: no `mcp.fleet` key, no Conduit-driven worktree unless the user explicitly checked "use worktree" in the UI.
-- [ ] **§7.4:** a fleet OpenCode/Claude worker's worktree carries a `## Fleet mission` block in `AGENTS.md`/`CLAUDE.md` respectively; a manual session's context file is byte-unchanged.
-- [ ] **§7.3:** a spawned Conductor's environment contains `CLAUDE_CODE_SUBAGENT_MODEL=claude-haiku-4-5-20251001`; a spawned worker's does not.
+- [x] A `Worker`-role caller's `fleet_spawn`/`fleet_send`/`fleet_stop`/`fleet_peek`/`fleet_list` calls are all rejected with `worker-role-cannot-orchestrate`; its `fleet_result` call still succeeds; a `Conductor`-role caller is unaffected by the new gate. (Implemented in Phase 1's commit — `authorize()` — since SPEC-C already needed it.)
+- [x] The OpenCode `"mcp"` key verification spike (task 0a) has been run against a real installed `opencode` (1.17.13) and its result (pass, real handshake observed) is recorded in a code comment above `inject_fleet_mcp` — this phase does not ship on an unverified assumption.
+- [x] A `fleet_spawn` call with `agent: "opencode"` produces a session whose `Session.worktree_path` (computed by `add_session`, unchanged) is **physically created** by `worktree::add` before the PTY starts, and whose cwd is that path. (`pty_spawn`'s new Conduit-driven-worktree branch; unit-tested via `worktree::add`'s own tests + `fleet_spawn`'s agent-param plumbing.)
+- [x] The spawned OpenCode worker's `OPENCODE_CONFIG_CONTENT` contains both the local-model provider config (if configured) **and** the `mcp.fleet` entry pointing at the correct `conductor=<id>` URL. (`inject_fleet_mcp_adds_mcp_key_without_disturbing_provider_config`.)
+- [x] `cargo test --manifest-path src-tauri/Cargo.toml` passes, including all new tests above (168 total, all green).
+- [ ] **Not yet done by the implementing agent — needs a live desktop session:** launch with `CONDUIT_DATA_DIR_NAME=ConduitTauri-dev`, spawn an OpenCode fleet worker from a live Conductor, confirm in the OpenCode session's own tool list that `conduit-fleet`/`fleet_result` is visible and `fleet_spawn`/etc. is not. Flagged for the human to confirm before merge (CLAUDE.md: don't PR/push until personally tested).
+- [x] A **manual (non-fleet) OpenCode session** is unaffected: `has_mission`/`mission_record` are only ever `Some` for a session with a real Mission record on the board (`fleet_spawn`'s own write) — a manual session never has one, so `inject_fleet_mcp`/the Conduit-driven worktree branch never fire for it. No new test needed beyond the existing `opencode_config_none_when_disabled_or_incomplete`-style coverage, since the guard is the same `mission_record` check already tested via `has_mission`'s derivation.
+- [x] **§7.4 (scope-narrowed, see note above):** a fleet Codex/Gemini/OpenCode/Antigravity worker's worktree carries a `## Fleet mission` block in `AGENTS.md`; a manual session's context file is byte-unchanged (`write_mission_context_*` tests). Claude workers get the Tier-1 MCP channel instead, not an AGENTS.md/CLAUDE.md block.
+- [x] **§7.3:** a spawned Conductor's environment contains `CLAUDE_CODE_SUBAGENT_MODEL=claude-haiku-4-5-20251001`; a spawned worker's does not (`conductor_spawn_sets_subagent_model_env` / `worker_spawn_does_not_set_subagent_model_env`).
 
 ---
 

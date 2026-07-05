@@ -66,6 +66,7 @@ pub fn tool_specs() -> Vec<Value> {
                 "properties": {
                     "task": { "type": "string" },
                     "name": { "type": "string" },
+                    "agent": { "type": "string", "enum": ["claude", "codex", "gemini", "opencode", "antigravity"], "description": "Defaults to \"claude\". See fleet_capabilities for what each agent is good at and its tier (structured-result support)." },
                     "objective": { "type": "string", "description": "The mandate, if different/more precise than `task`." },
                     "outputShape": { "type": "string", "description": "What a done result should look like." },
                     "boundaries": { "type": "string", "description": "What the worker must NOT do." }
@@ -254,6 +255,17 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
                 .and_then(|v| v.as_str())
                 .unwrap_or("Worker")
                 .to_string();
+            // SPEC-A: any of the five adapters, not just Claude. Defaults to "claude" for
+            // back-compat with an in-flight Conductor session that predates this field.
+            // `add_session` always isolates in a worktree regardless of which adapter this
+            // resolves to -- `pty_spawn` picks Claude's native `--worktree` or Conduit's
+            // own `worktree::add` per-adapter, so no branching is needed here.
+            let agent_str = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or("claude");
+            let agent: crate::agent::AgentId = serde_json::from_value(json!(agent_str))
+                .map_err(|_| format!("unknown agent: {agent_str}"))?;
             let snap = ctx
                 .store
                 .fleet_snapshot(&ctx.conductor_id)
@@ -270,7 +282,7 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
                     &snap.project_id,
                     name,
                     true, // always worktree-isolated
-                    crate::agent::AgentId::Claude,
+                    agent,
                     SessionRole::Worker,
                 )
                 .ok_or("spawn-failed")?;
@@ -279,7 +291,7 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
             // falls back to `task` so an older/plain fleet_spawn call still yields *some*
             // structured mandate, not nothing.
             let mission = json!({
-                "agent": "claude",
+                "agent": agent_str,
                 "modelTier": Value::Null,
                 "objective": args.get("objective").and_then(|v| v.as_str()).unwrap_or(task),
                 "outputShape": args.get("outputShape").and_then(|v| v.as_str()),

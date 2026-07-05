@@ -373,15 +373,22 @@ impl ProviderAdapter for OpenCodeAdapter {
         Some("npm install -g opencode-ai@latest".into())
     }
     // Fresh launch like Codex/Gemini: opencode generates its own session ids, so there is
-    // no caller-pinned resume; worktree isolation is out of scope for this tier.
+    // no caller-pinned resume. `--prompt` seeds the message into the TUI session and then
+    // STAYS interactive (unlike `opencode run "<msg>"`, which is a one-shot that exits) --
+    // keeping fleet workers durable/human-visible per the design's invariant 6. `flags`
+    // carries no OpenCode CLI text today (its MCP/local-model wiring is 100% env-var-based)
+    // but stays available for future use.
     fn build_invocation(
         &self,
         _session_id: &str,
         _projects_dir: Option<&Path>,
-        _flags: &str,
-        _initial_prompt: Option<&str>,
+        flags: &str,
+        initial_prompt: Option<&str>,
     ) -> String {
-        "opencode || opencode".to_string()
+        let prompt = initial_prompt
+            .map(|p| format!(" --prompt {}", crate::pty::quote_arg(p)))
+            .unwrap_or_default();
+        format!("opencode{flags}{prompt} || opencode{flags}{prompt}")
     }
     fn plugin_profile(&self) -> Option<crate::hooks::PluginProfile> {
         Some(crate::hooks::PluginProfile {
@@ -518,6 +525,54 @@ pub fn build_opencode_config(
         config_json: root.to_string(),
         api_key: api_key.map(str::to_string),
     })
+}
+
+/// Merge the fleet MCP server into an OpenCode spawn config (or start a fresh one).
+/// Independent of `build_opencode_config`/local-model routing -- callable whenever this
+/// OpenCode session is a fleet worker, regardless of `OpenCodeSettings.enabled`. Wired as
+/// a "remote" (streamable-HTTP) server, matching Conduit's fleet MCP server's own
+/// transport (`fleet_mcp.rs`, `"type": "http"` on the Claude side).
+///
+/// This is a DIFFERENT mechanism from the user-editable MCP matrix (`mcp_apply` /
+/// `McpServer`, `lib.rs`) that still reports `supportsMcp: false` for OpenCode per
+/// `docs/superpowers/specs/2026-06-30-opencode-integration-tier-2-design.md` -- that
+/// remains unsupported and unchanged. This is a single, ephemeral, Conduit-injected `mcp`
+/// key that exists only for the lifetime of one fleet-worker spawn, never surfaced in or
+/// managed by the MCP matrix UI.
+///
+/// **Verified spike (2026-07-05), not just asserted:** against the installed opencode
+/// 1.17.13, `OPENCODE_CONFIG_CONTENT` with a top-level `"mcp"` key containing a
+/// `"remote"`-type server is recognized end-to-end. `opencode debug config` echoed the
+/// injected `mcp.fleet` block verbatim in its resolved config. Pointed at a throwaway
+/// Python HTTP responder that mirrors this file's own `fleet_mcp.rs` protocol exactly
+/// (JSON-RPC 2.0, GET->405, idempotent `initialize`), `opencode mcp list` reported
+/// "✓ fleet connected", and the responder's log showed the full real handshake: two
+/// `initialize` calls (one from a manual probe, one from opencode itself --
+/// `clientInfo: {name: "opencode", version: "1.17.13"}`, `protocolVersion: 2025-11-25`),
+/// then `notifications/initialized`, then `tools/list`. This is the same
+/// initialize-twice/GET-405 shape the original `claude` MCP spike (conductor design, Task
+/// 0) already validated Conduit's server against -- OpenCode's client behaves compatibly.
+/// See the Phase 2 plan doc for the exact commands run.
+pub fn inject_fleet_mcp(
+    base: Option<OpenCodeSpawnConfig>,
+    mcp_port: u16,
+    conductor_id: &str,
+) -> OpenCodeSpawnConfig {
+    let mut root: serde_json::Value = base
+        .as_ref()
+        .and_then(|c| serde_json::from_str(&c.config_json).ok())
+        .unwrap_or_else(|| serde_json::json!({ "$schema": "https://opencode.ai/config.json" }));
+    root["mcp"] = serde_json::json!({
+        "fleet": {
+            "type": "remote",
+            "url": format!("http://127.0.0.1:{mcp_port}/mcp?conductor={conductor_id}"),
+            "enabled": true,
+        }
+    });
+    OpenCodeSpawnConfig {
+        config_json: root.to_string(),
+        api_key: base.and_then(|c| c.api_key),
+    }
 }
 
 /// Resolve the adapter for an agent id.
@@ -919,6 +974,54 @@ mod tests {
         let mut s = oc_settings();
         s.base_url = String::new();
         assert!(build_opencode_config(&s, None, false).is_none());
+    }
+
+    #[test]
+    fn opencode_appends_initial_prompt_via_prompt_flag() {
+        let cmd = OpenCodeAdapter.build_invocation("sid", None, "", Some("do X"));
+        #[cfg(not(windows))]
+        let expected = "opencode --prompt 'do X' || opencode --prompt 'do X'";
+        #[cfg(windows)]
+        let expected = "opencode --prompt \"do X\" || opencode --prompt \"do X\"";
+        assert_eq!(cmd, expected);
+    }
+
+    #[test]
+    fn inject_fleet_mcp_adds_mcp_key_without_disturbing_provider_config() {
+        let base = build_opencode_config(&oc_settings(), None, false);
+        let merged = inject_fleet_mcp(base, 8480, "cond-1");
+        let v: serde_json::Value = serde_json::from_str(&merged.config_json).unwrap();
+        assert_eq!(v["provider"]["conduit"]["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(
+            v["mcp"]["fleet"]["url"],
+            "http://127.0.0.1:8480/mcp?conductor=cond-1"
+        );
+        assert_eq!(v["mcp"]["fleet"]["type"], "remote");
+        assert_eq!(v["mcp"]["fleet"]["enabled"], true);
+    }
+
+    #[test]
+    fn inject_fleet_mcp_works_with_no_base_config() {
+        // Local-model routing off (or agent != OpenCode's local path) -- fleet MCP must
+        // still wire cleanly on top of nothing.
+        let merged = inject_fleet_mcp(None, 8480, "cond-2");
+        assert!(merged.api_key.is_none());
+        let v: serde_json::Value = serde_json::from_str(&merged.config_json).unwrap();
+        assert_eq!(
+            v["mcp"]["fleet"]["url"],
+            "http://127.0.0.1:8480/mcp?conductor=cond-2"
+        );
+        assert!(
+            v.get("provider").is_none(),
+            "no provider config was ever given"
+        );
+    }
+
+    #[test]
+    fn inject_fleet_mcp_preserves_the_api_key() {
+        let base = build_opencode_config(&oc_settings(), Some("secret-key"), true);
+        let merged = inject_fleet_mcp(base, 8480, "cond-3");
+        assert_eq!(merged.api_key.as_deref(), Some("secret-key"));
     }
 
     #[test]

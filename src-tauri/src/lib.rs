@@ -102,24 +102,32 @@ fn pty_spawn(
     // the SAME MCP server, scoped to its own id, but only a tiny brief instead of the
     // Conductor's persona -- `authorize()` server-side restricts it to fleet_result alone,
     // so attaching the connection at all is safe even though the persona here is minimal.
-    let has_mission = !shell_only
-        && role.as_deref() == Some("worker")
-        && store
-            .fleet_snapshot(&session_id)
-            .map(|snap| {
-                board
-                    .query(&snap.project_id, Some(crate::board::BoardKind::Mission))
-                    .iter()
-                    .any(|m| m.author_session == session_id)
-            })
-            .unwrap_or(false);
-    let (mcp_config_path, system_prompt) = if !shell_only && role.as_deref() == Some("conductor") {
+    let mission_record = if !shell_only && role.as_deref() == Some("worker") {
+        store.fleet_snapshot(&session_id).and_then(|snap| {
+            board
+                .query(&snap.project_id, Some(crate::board::BoardKind::Mission))
+                .into_iter()
+                .find(|m| m.author_session == session_id)
+        })
+    } else {
+        None
+    };
+    let has_mission = mission_record.is_some();
+    let is_conductor = !shell_only
+        && role.as_deref() == Some("conductor")
+        && agent == crate::agent::AgentId::Claude;
+    // `--mcp-config`/`--append-system-prompt` are Claude CLI flags, carried through
+    // `flags` into `build_invocation` -- ONLY meaningful for Claude. OpenCode's fleet-MCP
+    // wiring goes entirely through `OPENCODE_CONFIG_CONTENT` (see the `opencode` block
+    // below); passing these as bogus CLI flags to `opencode` itself would break its
+    // invocation outright, so this branch is deliberately Claude-only.
+    let (mcp_config_path, system_prompt) = if is_conductor {
         let mcp_port = fleet.mcp_port.load(Ordering::SeqCst);
         (
             crate::fleet::write_mcp_config(mcp_port, &session_id),
             Some(crate::fleet::CONDUCTOR_PERSONA.to_string()),
         )
-    } else if has_mission {
+    } else if has_mission && agent == crate::agent::AgentId::Claude {
         let mcp_port = fleet.mcp_port.load(Ordering::SeqCst);
         (
             crate::fleet::write_mcp_config(mcp_port, &session_id),
@@ -143,7 +151,18 @@ fn pty_spawn(
         let settings = store.opencode_settings();
         let pin = settings.pin_local
             || (store.is_private_mode() && store.is_session_local_only(&session_id));
-        crate::agent::build_opencode_config(&settings, store.opencode_key().as_deref(), pin)
+        let base =
+            crate::agent::build_opencode_config(&settings, store.opencode_key().as_deref(), pin);
+        if has_mission {
+            // SPEC-A Tier 1: an OpenCode fleet worker gets the SAME fleet MCP server a
+            // Claude worker does, layered on top of whatever local-model config applies
+            // (or nothing, if local-model routing is off) -- Tier-1 participation must
+            // work independently of that feature.
+            let mcp_port = fleet.mcp_port.load(Ordering::SeqCst);
+            Some(crate::agent::inject_fleet_mcp(base, mcp_port, &session_id))
+        } else {
+            base
+        }
     } else {
         None
     };
@@ -158,6 +177,41 @@ fn pty_spawn(
         let (cwd, worktree_arg) =
             worktree::spawn_target(&working_directory, slug, &wt_path, exists);
         (cwd, worktree_arg, settings)
+    } else if worktree_name.is_some() && !adapter.supports_worktree() {
+        // SPEC-A: Conduit-driven worktree isolation for the four adapters with no
+        // built-in `--worktree` flag. `Store::add_session` already computes
+        // `worktree_path`/`branch` agent-agnostically when `use_worktree=true` -- this is
+        // the first place that path is actually REALIZED on disk for a non-Claude agent
+        // (previously silently inert; see Audit Finding 1).
+        let slug = worktree_name.as_deref().unwrap();
+        let wt_path = worktree::worktree_path(&working_directory, slug);
+        let branch = worktree::branch_name(slug);
+        if !Path::new(&wt_path).exists() {
+            let base_ref =
+                crate::git::current_branch(&working_directory).unwrap_or_else(|| "HEAD".into());
+            if let Err(e) = worktree::add(&working_directory, &wt_path, &branch, &base_ref) {
+                eprintln!("conduit: git worktree add failed for {slug}: {e}");
+                // Fail-safe: surface the error rather than silently spawning unisolated in
+                // the shared project root -- an isolation failure must be visible, never
+                // quietly downgraded to "no isolation".
+                return Err(format!("worktree setup failed: {e}"));
+            }
+        }
+        // Install this adapter's status/result/note channel INTO the worktree, not the
+        // repo root -- routing must be scoped to the worker's own tree.
+        if let Some(profile) = adapter.hooks_profile() {
+            hooks::install_profile(&wt_path, port, &profile);
+        }
+        if let Some(plugin) = adapter.plugin_profile() {
+            hooks::install_plugin(&wt_path, port, &plugin);
+        }
+        // §7.4: brief a Tier-2/3 worker via AGENTS.md since it has no MCP channel to learn
+        // its mission from. Only fires for a real fleet_spawn mission -- never for a
+        // manual/custom session that merely happens to use a worktree.
+        if let Some(mission) = &mission_record {
+            hooks::write_mission_context(&wt_path, &mission.payload);
+        }
+        (wt_path, None, None)
     } else {
         // Normal session: install this agent's status integration. Hook-based agents
         // (Claude/Codex/Gemini) write a settings/hooks file; OpenCode installs a JS
@@ -187,6 +241,7 @@ fn pty_spawn(
         agent,
         suppress_remote,
         opencode,
+        is_conductor,
         on_event,
     )
 }

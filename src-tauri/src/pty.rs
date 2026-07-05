@@ -166,6 +166,7 @@ impl PtyManager {
         agent: crate::agent::AgentId,
         suppress_remote: bool,
         opencode: Option<crate::agent::OpenCodeSpawnConfig>,
+        is_conductor: bool,
         on_event: Channel<String>,
     ) -> Result<(), String> {
         // Already running → re-attach the live reader to the new channel and force
@@ -271,6 +272,13 @@ impl PtyManager {
         // variable") and `claude` falls off PATH. Strip it from the child env so the
         // shell's nvm works regardless of how Conduit itself was launched.
         cmd.env_remove("npm_config_prefix");
+        // §7.3 research lever: route the CONDUCTOR's native Task subagents (the
+        // §3-preferred path over fleet_spawn for homogeneous Claude parallelism) to Haiku
+        // -- a documented 40-70% saving on multi-agent workflows. Scoped to the Conductor
+        // only; a worker that is itself a specialist may need a stronger subagent model.
+        if let Some((k, v)) = subagent_model_env(is_conductor) {
+            cmd.env(k, v);
+        }
         if !shell_only {
             cmd.env("CONDUIT_SESSION_ID", &session_id);
             cmd.env("CONDUIT_HOOK_PORT", hook_port.to_string());
@@ -596,6 +604,14 @@ pub(crate) fn transcript_path(session_id: &str, projects_dir: &Path) -> Option<P
         })
 }
 
+/// §7.3: the env var/value pair to set on a Conductor spawn (`None` for a worker or any
+/// non-Conductor session). Pulled out as a pure function since `CommandBuilder` has no
+/// way to read its env back afterward, so this is the only part of the wiring that's
+/// actually unit-testable -- the call site just applies whatever this returns.
+pub(crate) fn subagent_model_env(is_conductor: bool) -> Option<(&'static str, &'static str)> {
+    is_conductor.then_some(("CLAUDE_CODE_SUBAGENT_MODEL", "claude-haiku-4-5-20251001"))
+}
+
 /// Resolve Claude's transcript store: `$CLAUDE_CONFIG_DIR/projects` if set,
 /// else `~/.claude/projects`. None when no home dir is available.
 pub(crate) fn claude_projects_dir() -> Option<PathBuf> {
@@ -741,6 +757,19 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const ID: &str = "11111111-2222-3333-4444-555555555555";
+
+    #[test]
+    fn conductor_spawn_sets_subagent_model_env() {
+        assert_eq!(
+            subagent_model_env(true),
+            Some(("CLAUDE_CODE_SUBAGENT_MODEL", "claude-haiku-4-5-20251001"))
+        );
+    }
+
+    #[test]
+    fn worker_spawn_does_not_set_subagent_model_env() {
+        assert_eq!(subagent_model_env(false), None);
+    }
 
     #[test]
     fn strip_ansi_removes_csi_and_osc_sequences() {
