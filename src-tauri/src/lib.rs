@@ -155,22 +155,28 @@ fn pty_spawn(
     let is_conductor = !shell_only
         && role.as_deref() == Some("conductor")
         && agent == crate::agent::AgentId::Claude;
-    // `--mcp-config`/`--append-system-prompt` are Claude CLI flags, carried through
+    // `--mcp-config`/`--append-system-prompt-file` are Claude CLI flags, carried through
     // `flags` into `build_invocation` -- ONLY meaningful for Claude. OpenCode's fleet-MCP
     // wiring goes entirely through `OPENCODE_CONFIG_CONTENT` (see the `opencode` block
     // below); passing these as bogus CLI flags to `opencode` itself would break its
     // invocation outright, so this branch is deliberately Claude-only.
-    let (mcp_config_path, system_prompt) = if is_conductor {
+    //
+    // The persona rides as a FILE (`--append-system-prompt-file`), never inline: inline
+    // `--append-system-prompt <~5KB persona>` overflowed cmd.exe's 8191-char command-line
+    // limit on Windows once `build_invocation` doubled the flag string for its `||`
+    // fallback -- the "command line is too long" Conductor-spawn failure. See
+    // `fleet::write_persona_file`.
+    let (mcp_config_path, system_prompt_file) = if is_conductor {
         let mcp_port = fleet.mcp_port.load(Ordering::SeqCst);
         (
             crate::fleet::write_mcp_config(mcp_port, &session_id),
-            Some(crate::fleet::CONDUCTOR_PERSONA.to_string()),
+            crate::fleet::write_persona_file(&session_id, crate::fleet::CONDUCTOR_PERSONA),
         )
     } else if gets_fleet_mcp && agent == crate::agent::AgentId::Claude {
         let mcp_port = fleet.mcp_port.load(Ordering::SeqCst);
         (
             crate::fleet::write_mcp_config(mcp_port, &session_id),
-            Some(crate::fleet::WORKER_BRIEF_SUFFIX.to_string()),
+            crate::fleet::write_persona_file(&session_id, crate::fleet::WORKER_BRIEF_SUFFIX),
         )
     } else {
         (None, None)
@@ -289,7 +295,7 @@ fn pty_spawn(
         worktree_arg,
         settings_path,
         mcp_config_path,
-        system_prompt,
+        system_prompt_file,
         initial_prompt,
         account_config_dir,
         agent,

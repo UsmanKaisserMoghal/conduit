@@ -1213,3 +1213,47 @@ documented debt rather than expanding this pass further:**
   gate; every other verb, including the unconditional `fleet.record` mirror,
   remains exactly as forgeable as before this expansion). Left as-is,
   consistent with that already-agreed scope line.
+
+## Post-install test findings (2026-07-06) — owner's first manual run
+
+The owner installed the rebuilt MSI (`0.5.0-7`) and ran it with only `agy` + `claude`
+installed. Four issues surfaced; two were fixed immediately (below), two deferred to
+their own plans.
+
+1. **[BUG, Windows-only, BLOCKING the Conductor] Conductor spawn fails with "The command
+   line is too long." — ✅ FIXED (2026-07-06).** Root cause: the ~5,000-char
+   `CONDUCTOR_PERSONA` was passed **inline** via `--append-system-prompt "<persona>"`
+   (`pty.rs::build_script_win` → `flags`), and `ClaudeAdapter::build_invocation`
+   **duplicates the entire `flags` string** for the `|| claude{flags}` fallback — so
+   ~10,000 chars hit cmd.exe's hard **8,191-char** command-line limit. POSIX `sh -c`
+   (~2 MB ARG_MAX) never trips it, which is why macOS is fine and plain (persona-less)
+   Claude/agy sessions work on Windows too. **Fix:** new `fleet::write_persona_file`
+   writes the persona to `<data-dir>/conductor-persona-<id>.txt` (exactly as
+   `write_mcp_config` already does for MCP), and both `build_script`/`build_script_win`
+   now emit `--append-system-prompt-file <path>` (verified real flag via `claude --help`).
+   Off the command line entirely, cross-platform, persona-length-proof. Applies to the
+   worker brief (`WORKER_BRIEF_SUFFIX`) too. Tests:
+   `build_script_win_conductor_stays_under_cmd_line_limit` (asserts <8000 chars and that
+   inlining ×2 would have overflowed), plus no-inline guards on the existing conductor
+   flag tests.
+2. **[BUG, multi-account] Usage meter shows the WRONG Claude account — ✅ FIXED
+   (2026-07-06).** A multi-account user who selected "personal" saw "work" usage.
+   `claude_usage.rs` hardcoded `~/.claude` for BOTH the local-stats read
+   (`stats-cache.json`) and the plan-usage token read (`.credentials.json`), ignoring the
+   account registry entirely — so it always read the first/only account. **Fix:** new
+   `Store::default_account_config_dir()` resolves the selected default account's
+   `config_dir`; `fetch_claude_usage` + `connect_claude_plan_usage` take the store, resolve
+   it, and thread it through a new `claude_config_dir()` helper into both the stats path and
+   the per-platform token read (Windows/Linux read `<dir>/.credentials.json`; macOS prefers
+   that file, else the Keychain). The ambient auto-reconnect (`useClaudeAmbient`) then picks
+   up the right account with no extra clicks. Test:
+   `config_dir_prefers_selected_account_over_home`. NOTE: requires the personal account to
+   be registered in Conduit and set as the default account (Settings → Accounts).
+3. **[Deferred to roadmap] Conductor is Claude-only; owner wants any agent to be able to
+   orchestrate.** This is Feature 10 in `claude_docs/ROADMAP.md` (heterogeneous Conductor)
+   — a big ask blocked on per-adapter MCP-injection of the orchestration tools. Not a bug;
+   a feature. Deferred.
+4. **[Deferred to its own plan] Usage meter is Claude-only + today-only (the BROADER
+   feature, distinct from the account bug in #2).** Full diagnosis and phased plan in
+   `claude_docs/feature-9-cross-agent-usage-meter.md` (Feature 9). The account fix in #2 is
+   effectively that plan's Phase-0 precursor.

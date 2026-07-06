@@ -160,7 +160,7 @@ impl PtyManager {
         worktree_name: Option<String>,
         settings_path: Option<String>,
         mcp_config_path: Option<String>,
-        system_prompt: Option<String>,
+        system_prompt_file: Option<String>,
         initial_prompt: Option<String>,
         account_config_dir: Option<String>,
         agent: crate::agent::AgentId,
@@ -226,7 +226,7 @@ impl PtyManager {
                     worktree_name.as_deref(),
                     settings_path.as_deref(),
                     mcp_config_path.as_deref(),
-                    system_prompt.as_deref(),
+                    system_prompt_file.as_deref(),
                     initial_prompt.as_deref(),
                     projects_dir.as_deref(),
                     model.as_deref(),
@@ -257,7 +257,7 @@ impl PtyManager {
                     worktree_name.as_deref(),
                     settings_path.as_deref(),
                     mcp_config_path.as_deref(),
-                    system_prompt.as_deref(),
+                    system_prompt_file.as_deref(),
                     initial_prompt.as_deref(),
                     projects_dir.as_deref(),
                     model.as_deref(),
@@ -705,7 +705,7 @@ fn build_script(
     worktree: Option<&str>,
     settings: Option<&str>,
     mcp_config: Option<&str>,
-    system_prompt: Option<&str>,
+    system_prompt_file: Option<&str>,
     initial_prompt: Option<&str>,
     projects_dir: Option<&Path>,
     model: Option<&str>,
@@ -721,8 +721,14 @@ fn build_script(
     if let Some(cfg) = mcp_config {
         flags.push_str(&format!(" --mcp-config {}", shell_quote(cfg)));
     }
-    if let Some(sp) = system_prompt {
-        flags.push_str(&format!(" --append-system-prompt {}", shell_quote(sp)));
+    // File, not inline text: see `fleet::write_persona_file` for the Windows
+    // command-line-length reason. `flags` is duplicated by build_invocation's `||`
+    // fallback, so keeping the persona out of it is what stays under cmd.exe's 8191 limit.
+    if let Some(path) = system_prompt_file {
+        flags.push_str(&format!(
+            " --append-system-prompt-file {}",
+            shell_quote(path)
+        ));
     }
     // SPEC-B: only ever populated for Claude (the caller in lib.rs gates on
     // agent == AgentId::Claude before resolving these) -- verified real flags, not a guess
@@ -758,7 +764,7 @@ fn build_script_win(
     worktree: Option<&str>,
     settings: Option<&str>,
     mcp_config: Option<&str>,
-    system_prompt: Option<&str>,
+    system_prompt_file: Option<&str>,
     initial_prompt: Option<&str>,
     projects_dir: Option<&Path>,
     model: Option<&str>,
@@ -774,8 +780,11 @@ fn build_script_win(
     if let Some(cfg) = mcp_config {
         flags.push_str(&format!(" --mcp-config {}", quote_arg(cfg)));
     }
-    if let Some(sp) = system_prompt {
-        flags.push_str(&format!(" --append-system-prompt {}", quote_arg(sp)));
+    // File, not inline text -- this is the actual fix for the Windows "command line is too
+    // long" Conductor failure (see `fleet::write_persona_file`): the ~5 KB persona must not
+    // ride on the cmd.exe command line, doubly so because build_invocation repeats `flags`.
+    if let Some(path) = system_prompt_file {
+        flags.push_str(&format!(" --append-system-prompt-file {}", quote_arg(path)));
     }
     // SPEC-B: only ever populated for Claude -- see build_script's matching comment.
     if let Some(m) = model {
@@ -905,20 +914,26 @@ mod tests {
             8423,
             "/repo",
             "/bin/zsh",
-            None,                      // worktree
-            Some("/cfg/hooks.json"),   // settings
-            Some("/cfg/mcp.json"),     // mcp_config
-            Some("Be the conductor."), // system_prompt
-            None,                      // initial_prompt
-            None,                      // projects_dir
-            None,                      // model
-            None,                      // effort
+            None,                     // worktree
+            Some("/cfg/hooks.json"),  // settings
+            Some("/cfg/mcp.json"),    // mcp_config
+            Some("/cfg/persona.txt"), // system_prompt_file
+            None,                     // initial_prompt
+            None,                     // projects_dir
+            None,                     // model
+            None,                     // effort
         );
         assert!(script.contains("--settings '/cfg/hooks.json'"), "{script}");
         assert!(script.contains("--mcp-config '/cfg/mcp.json'"), "{script}");
+        // The persona rides as a FILE path, never inline text (see write_persona_file):
+        // the bare `--append-system-prompt` (no `-file`) must not appear.
         assert!(
-            script.contains("--append-system-prompt 'Be the conductor.'"),
+            script.contains("--append-system-prompt-file /cfg/persona.txt"),
             "{script}"
+        );
+        assert!(
+            !script.contains("--append-system-prompt "),
+            "persona must never be inlined: {script}"
         );
     }
 
@@ -1048,7 +1063,7 @@ mod tests {
             None,
             Some(r"C:\cfg dir\hooks.json"),
             None,
-            Some("Be the conductor."),
+            Some(r"C:\cfg dir\persona.txt"),
             None,
             None,
             None,
@@ -1058,10 +1073,41 @@ mod tests {
             script.contains("--settings \"C:\\cfg dir\\hooks.json\""),
             "{script}"
         );
+        // Persona rides as a (double-quoted, spaced) FILE path -- never inline text. This
+        // is the guard for the Windows "command line is too long" Conductor-spawn fix.
         assert!(
-            script.contains("--append-system-prompt \"Be the conductor.\""),
+            script.contains("--append-system-prompt-file \"C:\\cfg dir\\persona.txt\""),
             "{script}"
         );
+        assert!(
+            !script.contains("--append-system-prompt \""),
+            "persona must never be inlined: {script}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_script_win_conductor_stays_under_cmd_line_limit() {
+        // The actual regression guard for "The command line is too long." The persona
+        // rides as a FILE path, so the doubled (`||` fallback) invocation stays far under
+        // cmd.exe's hard 8191-char ceiling even though the persona itself is ~5 KB.
+        let persona_path = r"C:\Users\u\AppData\Roaming\ConduitTauri\conductor-persona-11111111-2222-3333-4444-555555555555.txt";
+        let script = build_script_win(
+            &*crate::agent::adapter_for(crate::agent::AgentId::Claude),
+            ID,
+            None,
+            None,
+            Some(r"C:\Users\u\AppData\Roaming\ConduitTauri\conductor-mcp-x.json"),
+            Some(persona_path),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(script.len() < 8000, "len={}: {script}", script.len());
+        // Sanity: inlining the real persona twice (the OLD behavior) WOULD have overflowed
+        // the limit -- i.e. this test would be meaningless if the persona were tiny.
+        assert!(crate::fleet::CONDUCTOR_PERSONA.len() * 2 > 8191);
     }
 
     #[cfg(not(windows))]

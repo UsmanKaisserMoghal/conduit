@@ -107,12 +107,25 @@ pub fn parse_stats_cache(body: &str) -> LocalUsage {
     out
 }
 
-fn stats_cache_path() -> Option<std::path::PathBuf> {
-    dirs::home_dir().map(|h| h.join(".claude").join("stats-cache.json"))
+/// The Claude config dir to read usage/credentials from: the selected account's dir when
+/// one is set, else `~/.claude`. `config_dir` is the global default account's `config_dir`
+/// (resolved by the Tauri command from the store) -- passing it here is what makes the
+/// usage panel follow the account the user actually selected instead of always reading the
+/// first/only `~/.claude`. Bug: a multi-account user who selected "personal" saw "work"
+/// usage because both reads below hardcoded `~/.claude`.
+fn claude_config_dir(config_dir: Option<&str>) -> Option<std::path::PathBuf> {
+    match config_dir {
+        Some(d) if !d.trim().is_empty() => Some(std::path::PathBuf::from(d)),
+        _ => dirs::home_dir().map(|h| h.join(".claude")),
+    }
 }
 
-fn read_local_usage() -> LocalUsage {
-    stats_cache_path()
+fn stats_cache_path(config_dir: Option<&str>) -> Option<std::path::PathBuf> {
+    claude_config_dir(config_dir).map(|d| d.join("stats-cache.json"))
+}
+
+fn read_local_usage(config_dir: Option<&str>) -> LocalUsage {
+    stats_cache_path(config_dir)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|body| parse_stats_cache(&body))
         .unwrap_or_default()
@@ -125,14 +138,18 @@ pub struct ClaudeAuth {
     pub token: Mutex<Option<String>>,
 }
 
-/// Tauri command: local usage always; plan limits when a token is cached.
+/// Tauri command: local usage always; plan limits when a token is cached. Reads from the
+/// selected (default) account's config dir, not a hardcoded `~/.claude`, so a multi-account
+/// user sees the account they actually chose.
 #[tauri::command]
 pub async fn fetch_claude_usage(
     auth: tauri::State<'_, std::sync::Arc<ClaudeAuth>>,
+    store: tauri::State<'_, std::sync::Arc<crate::store::Store>>,
 ) -> Result<ClaudeUsage, String> {
     let token = auth.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let config_dir = store.default_account_config_dir();
     let usage = tauri::async_runtime::spawn_blocking(move || {
-        let local = read_local_usage();
+        let local = read_local_usage(config_dir.as_deref());
         let (plan, plan_source) = fetch_plan(token);
         ClaudeUsage { local, plan, plan_source }
     })
@@ -238,11 +255,20 @@ fn parse_oauth_token(raw: &str) -> Option<String> {
     }
 }
 
-/// Read the Claude Code OAuth access token from the macOS login Keychain.
-/// `-w` prints only the secret (a JSON blob). This triggers the macOS allow
-/// prompt; it runs only on explicit user action (the "Connect plan usage" button).
+/// Read the Claude Code OAuth access token for the selected account. A non-default account
+/// selected via `CLAUDE_CONFIG_DIR` stores its credentials as a plain `.credentials.json`
+/// in that dir, so prefer that when `config_dir` points at one; only fall back to the login
+/// Keychain (the DEFAULT account's store on macOS) when no per-dir file exists. `-w` prints
+/// only the secret; it triggers the macOS allow prompt, so this runs only on explicit user
+/// action (the "Connect plan usage" button).
 #[cfg(target_os = "macos")]
-fn read_oauth_token() -> Option<String> {
+fn read_oauth_token(config_dir: Option<&str>) -> Option<String> {
+    if let Some(dir) = config_dir.filter(|d| !d.trim().is_empty()) {
+        let file = std::path::Path::new(dir).join(".credentials.json");
+        if let Ok(raw) = std::fs::read_to_string(&file) {
+            return parse_oauth_token(&raw);
+        }
+    }
     let out = Command::new("security")
         .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
         .output()
@@ -262,15 +288,17 @@ fn read_oauth_token() -> Option<String> {
 /// Manager / DPAPI involved -- Claude Code itself stores this as a plain JSON file here,
 /// so `parse_oauth_token` is shared unmodified. No prompt/elevation needed to read it.
 #[cfg(windows)]
-fn read_oauth_token() -> Option<String> {
-    let path = dirs::home_dir()?.join(".claude").join(".credentials.json");
+fn read_oauth_token(config_dir: Option<&str>) -> Option<String> {
+    let path = claude_config_dir(config_dir)?.join(".credentials.json");
     parse_oauth_token(&std::fs::read_to_string(path).ok()?)
 }
 
-/// No known credential-store integration on other platforms yet.
+/// Other platforms (Linux): Claude Code stores `.credentials.json` as a plain file in the
+/// config dir, same shape as Windows -- read it from the selected account's dir.
 #[cfg(not(any(target_os = "macos", windows)))]
-fn read_oauth_token() -> Option<String> {
-    None
+fn read_oauth_token(config_dir: Option<&str>) -> Option<String> {
+    let path = claude_config_dir(config_dir)?.join(".credentials.json");
+    parse_oauth_token(&std::fs::read_to_string(path).ok()?)
 }
 
 /// Tauri command: connect plan usage. Reads the OAuth token from wherever this platform
@@ -279,10 +307,12 @@ fn read_oauth_token() -> Option<String> {
 #[tauri::command]
 pub async fn connect_claude_plan_usage(
     auth: tauri::State<'_, std::sync::Arc<ClaudeAuth>>,
+    store: tauri::State<'_, std::sync::Arc<crate::store::Store>>,
 ) -> Result<bool, String> {
     let auth = auth.inner().clone();
+    let config_dir = store.default_account_config_dir();
     let ok = tauri::async_runtime::spawn_blocking(move || {
-        let token = match read_oauth_token() {
+        let token = match read_oauth_token(config_dir.as_deref()) {
             Some(t) => t,
             None => return false,
         };
@@ -310,6 +340,31 @@ mod tests {
         {"date": "2026-06-26", "messageCount": 320, "sessionCount": 14, "toolCallCount": 900}
       ]
     }"#;
+
+    #[test]
+    fn config_dir_prefers_selected_account_over_home() {
+        // The account-usage bug: a selected (non-default-home) account dir must win, so the
+        // usage panel follows the account the user chose instead of always reading ~/.claude.
+        let selected = claude_config_dir(Some(r"C:\Users\u\.claude-personal\.claude")).unwrap();
+        assert_eq!(
+            selected,
+            std::path::Path::new(r"C:\Users\u\.claude-personal\.claude")
+        );
+        assert_eq!(
+            stats_cache_path(Some(r"C:\Users\u\.claude-personal\.claude")).unwrap(),
+            std::path::Path::new(r"C:\Users\u\.claude-personal\.claude").join("stats-cache.json")
+        );
+        // Empty/absent selection falls back to the home ~/.claude dir (single-account users).
+        let home_fallback = stats_cache_path(None);
+        let home_empty = stats_cache_path(Some("   "));
+        assert_eq!(home_fallback, home_empty);
+        if let Some(h) = dirs::home_dir() {
+            assert_eq!(
+                home_fallback.unwrap(),
+                h.join(".claude").join("stats-cache.json")
+            );
+        }
+    }
 
     #[test]
     fn parses_latest_day_tokens_sorted_desc() {

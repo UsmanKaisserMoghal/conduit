@@ -221,6 +221,22 @@ pub fn write_mcp_config(mcp_port: u16, conductor_id: &str) -> Option<String> {
     Some(path.to_string_lossy().to_string())
 }
 
+/// Write a session's system-prompt text (the `CONDUCTOR_PERSONA` or `WORKER_BRIEF_SUFFIX`)
+/// to a file in Conduit's data dir and return its path, for `claude
+/// --append-system-prompt-file <path>`. This MUST NOT be passed inline via
+/// `--append-system-prompt <text>`: on Windows the whole `cmd.exe /K` command line has a
+/// hard 8191-char limit, and `build_invocation` duplicates the flag string for its `||`
+/// fallback, so the ~5 KB persona (×2) overflows it and the Conductor fails to spawn with
+/// "The command line is too long." POSIX `sh -c` (~2 MB ARG_MAX) tolerated it, which is why
+/// only Windows hit the bug. A file path keeps the command line tiny and is
+/// persona-length-proof going forward. `session_id` scopes the filename so a Conductor and
+/// its workers never clobber each other's file.
+pub fn write_persona_file(session_id: &str, persona: &str) -> Option<String> {
+    let path = crate::store::data_dir().join(format!("conductor-persona-{session_id}.txt"));
+    std::fs::write(&path, persona).ok()?;
+    Some(path.to_string_lossy().to_string())
+}
+
 /// Maximum worker sessions the Conductor may have in a project (fan-out cap).
 pub const MAX_WORKERS: usize = 8;
 

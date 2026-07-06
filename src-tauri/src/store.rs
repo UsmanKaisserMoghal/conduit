@@ -620,6 +620,25 @@ impl Store {
             .clone()
     }
 
+    /// The config dir of the global default account, or None if no default is set / it no
+    /// longer resolves. Used by the (session-less) Claude usage panel so its local-token
+    /// read AND its plan-usage token read follow the account the user actually selected --
+    /// otherwise both silently read `~/.claude` (the first/only account) and show the wrong
+    /// account's usage. Mirrors `session_account_config_dir`'s default-account branch, minus
+    /// the per-session lookup (the usage panel is global, not tied to one session).
+    pub fn default_account_config_dir(&self) -> Option<String> {
+        let account_id = self
+            .default_account
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.config_dir.clone())
+    }
+
     /// Register an account. Errors on an empty / missing / duplicate config dir; else the
     /// new Account. The `.claude` dir need not be authenticated -- an empty one just drops
     /// the user into `claude`'s normal login flow inside the session.
