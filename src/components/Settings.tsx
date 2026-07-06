@@ -7,7 +7,8 @@ import { AccountList } from "./AccountList";
 import { TrustPanel } from "./TrustPanel";
 import { OpenCodePanel } from "./OpenCodePanel";
 
-type SettingsTab =
+// Exported for the native menu integration (menu → open Settings at a specific tab).
+export type SettingsTab =
   | "agents"
   | "accounts"
   | "mcp"
@@ -37,8 +38,14 @@ const NAV: Array<{ group: string; items: Array<{ id: SettingsTab; label: string 
   { group: "", items: [{ id: "about", label: "About" }] },
 ];
 
-export function Settings({ onClose }: { onClose: () => void }) {
-  const [tab, setTab] = useState<SettingsTab>("agents");
+export function Settings({
+  onClose,
+  initialTab,
+}: {
+  onClose: () => void;
+  initialTab?: SettingsTab;
+}) {
+  const [tab, setTab] = useState<SettingsTab>(initialTab ?? "agents");
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
