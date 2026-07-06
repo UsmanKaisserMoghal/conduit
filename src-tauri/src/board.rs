@@ -147,6 +147,11 @@ impl BoardState {
     /// Note records on one channel within one project, oldest first, optionally only
     /// those strictly after `since` (a record id). Backs `fleet_inbox` (SPEC-F). NOT
     /// trust-filtered, same rule as `query` -- the caller applies `can_read`.
+    ///
+    /// A `since` id that can't be found (e.g. it aged out of the per-project ring after
+    /// enough traffic) returns empty, not everything -- a caller polling incrementally
+    /// has no way to tell "nothing new" apart from "your bookmark is stale" otherwise,
+    /// and would silently re-process a channel's entire history at that point.
     pub fn query_notes(
         &self,
         project_id: &str,
@@ -159,9 +164,10 @@ impl BoardState {
             .filter(|r| r.payload.get("channel").and_then(|c| c.as_str()) == Some(channel))
             .collect();
         if let Some(since_id) = since {
-            if let Some(pos) = notes.iter().position(|r| r.id == since_id) {
-                notes = notes.split_off(pos + 1);
-            }
+            notes = match notes.iter().position(|r| r.id == since_id) {
+                Some(pos) => notes.split_off(pos + 1),
+                None => Vec::new(),
+            };
         }
         notes
     }
@@ -266,6 +272,20 @@ mod tests {
         assert_eq!(after_mid.len(), 2);
         assert_eq!(after_mid[0].payload["text"], "second");
         assert_eq!(after_mid[1].payload["text"], "third");
+    }
+
+    #[test]
+    fn query_notes_with_an_unresolvable_since_returns_empty_not_everything() {
+        // Regression test for an audit finding: a `since` id that doesn't match any
+        // current record (e.g. it aged out of the ring) must not silently fall back to
+        // "return the whole channel" -- a caller polling incrementally can't otherwise
+        // tell "nothing new" apart from "your bookmark expired".
+        let board = BoardState::default();
+        board.append(BoardRecord::note("w1", "proj-a", "general", "first"));
+        board.append(BoardRecord::note("w1", "proj-a", "general", "second"));
+
+        let result = board.query_notes("proj-a", "general", Some("never-existed"));
+        assert!(result.is_empty());
     }
 
     #[test]

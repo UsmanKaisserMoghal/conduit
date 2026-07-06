@@ -438,7 +438,15 @@ function SessionContextMenu() {
       void setSessionTrust(
         sid,
         siloed
-          ? { clearance: "public", silo: false, localOnly: false, channels: [], modelTier: null, seedMemory: null }
+          ? {
+              clearance: "public",
+              silo: false,
+              localOnly: false,
+              channels: [],
+              modelTier: null,
+              seedMemory: null,
+              effort: null,
+            }
           : {
               clearance: "confidential",
               silo: true,
@@ -446,6 +454,7 @@ function SessionContextMenu() {
               channels: menuSession.channels ?? [],
               modelTier: menuSession.modelTier ?? null,
               seedMemory: menuSession.seedMemory ?? null,
+              effort: menuSession.effort ?? null,
             },
       );
       if (!privateMode && !siloed) {
@@ -474,6 +483,7 @@ function SessionContextMenu() {
         channels,
         modelTier: menuSession.modelTier ?? null,
         seedMemory: menuSession.seedMemory ?? null,
+        effort: menuSession.effort ?? null,
       });
     }
     closeMenu();

@@ -728,10 +728,17 @@ pub fn capability_card(agent: AgentId) -> serde_json::Value {
         AgentId::Gemini => serde_json::json!({
             "agent": "gemini",
             "tier": 2,
-            "structuredResult": true,
+            // Phase 4G shipped BLOCKED (no `gemini` binary to spike against here):
+            // build_invocation is still the pre-existing "gemini || gemini" constant
+            // with no result HookRow, so there is currently no code path by which a
+            // Gemini worker could ever produce a fleet_result. Was `true` before an
+            // audit caught the mismatch against this same card's own "BLOCKED" note
+            // and the persona's routing advice -- flip back to `true` only once
+            // Phase 4G's spike actually confirms and ships the hook-channel wiring.
+            "structuredResult": false,
             "mailbox": false,
             "whenToUse": "Cost-optimized coding on a Google model -- prefer Gemini 3 FLASH over Pro (Flash is both cheaper and higher-scoring on SWE-bench Verified). NOTE: this adapter is currently BLOCKED/unverified on this dev machine (`gemini` binary not found) -- treat as unavailable until confirmed.",
-            "whenNotToUse": "Anything needing fleet_note/fleet_inbox (no mailbox origination, same limitation as Codex)."
+            "whenNotToUse": "Anything needing fleet_note/fleet_inbox (no mailbox origination, same limitation as Codex). Anything expecting a fleet_result -- currently BLOCKED, no result path exists yet."
         }),
         AgentId::Antigravity => serde_json::json!({
             "agent": "antigravity",
@@ -1392,6 +1399,10 @@ mod tests {
             capability_card(AgentId::Antigravity)["structuredResult"],
             false
         );
+        // Gemini shipped BLOCKED (Phase 4G, no result HookRow, build_invocation
+        // unchanged) -- its card must not claim a structured-result path that does
+        // not exist yet (an audit caught this mismatch; regression guard).
+        assert_eq!(capability_card(AgentId::Gemini)["structuredResult"], false);
         // Tier 1 adapters get both.
         assert_eq!(capability_card(AgentId::Claude)["mailbox"], true);
         assert_eq!(capability_card(AgentId::OpenCode)["mailbox"], true);

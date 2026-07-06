@@ -145,7 +145,8 @@ pub fn start(
             // sessionend), which stay exactly as forgeable as before: a conscious scope
             // line, not an oversight (Audit Finding 2).
             if (event == "result" || event == "note")
-                && ingest_high_stakes_verb(&store, &board, &session, &event, &parsed).is_err()
+                && ingest_high_stakes_verb(&store, &board, &fleet, &session, &event, &parsed)
+                    .is_err()
             {
                 if std::env::var("CONDUIT_HOOK_LOG").as_deref() == Ok("1") {
                     eprintln!("[hook] rejected {event} from unknown session={session}");
@@ -200,14 +201,35 @@ fn hook_record_for(
 /// (deny-by-default, the same primitive SPEC-0 uses for `fleet_peek`/`fleet_send`)
 /// before ever writing to the board. `Err(())` for an unknown session id -- the caller
 /// decides whether to log and always `continue`s the request either way.
+///
+/// A `note` additionally gets the same two guardrails `fleet_note`'s MCP arm enforces
+/// (`fleet_mcp.rs`'s `on_channel` + `FleetState::note_rate_ok`) -- an audit found this
+/// hook-ingestion path originally skipped both, letting a Tier-2 worker's hook body
+/// (attacker-shaped if forged) post to a channel it never joined, or flood the board at
+/// unlimited rate since only the MCP path was rate-limited.
 fn ingest_high_stakes_verb(
     store: &crate::store::Store,
     board: &crate::board::BoardState,
+    fleet: &crate::fleet::FleetState,
     session: &str,
     event: &str,
     parsed: &Value,
 ) -> Result<(), ()> {
     let snap = store.fleet_snapshot(session).ok_or(())?;
+    if event == "note" {
+        if !fleet.note_rate_ok(session) {
+            return Err(());
+        }
+        let channel = parsed.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+        let is_member = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == session)
+            .is_some_and(|s| s.channels.iter().any(|c| c == channel));
+        if !is_member {
+            return Err(());
+        }
+    }
     board.append(hook_record_for(session, &snap.project_id, event, parsed));
     Ok(())
 }
@@ -608,9 +630,8 @@ fn command(event: &str, port: u16) -> Value {
     // `is_conduit_entry` idempotency matching. Elsewhere keep the POSIX form.
     #[cfg(windows)]
     let cmd = {
-        let url = format!(
-            "http://127.0.0.1:{port}/hook?session=%CONDUIT_SESSION_ID%&event={event}"
-        );
+        let url =
+            format!("http://127.0.0.1:{port}/hook?session=%CONDUIT_SESSION_ID%&event={event}");
         format!(
             "curl -s -m 2 -X POST -H \"Content-Type: application/json\" --data-binary @- \"{url}\" >NUL 2>&1 || ver >NUL"
         )
@@ -994,9 +1015,11 @@ mod tests {
     fn rejects_result_from_unknown_session() {
         let (store, project_id, _worker_id) = store_with_one_session("reject");
         let board = crate::board::BoardState::default();
+        let fleet = crate::fleet::FleetState::default();
         let res = ingest_high_stakes_verb(
             &store,
             &board,
+            &fleet,
             "totally-unknown-session-id",
             "result",
             &json!({"status": "success", "summary": "done"}),
@@ -1012,9 +1035,11 @@ mod tests {
     fn accepts_result_from_known_session() {
         let (store, project_id, worker_id) = store_with_one_session("accept");
         let board = crate::board::BoardState::default();
+        let fleet = crate::fleet::FleetState::default();
         let res = ingest_high_stakes_verb(
             &store,
             &board,
+            &fleet,
             &worker_id,
             "result",
             &json!({"status": "success", "summary": "done"}),
@@ -1029,11 +1054,20 @@ mod tests {
     #[test]
     fn note_verb_enforces_512_byte_cap() {
         let (store, project_id, worker_id) = store_with_one_session("note_cap");
+        store.set_session_trust(
+            &worker_id,
+            crate::store::SessionTrust {
+                channels: vec!["project".into()],
+                ..Default::default()
+            },
+        );
         let board = crate::board::BoardState::default();
+        let fleet = crate::fleet::FleetState::default();
         let oversized = "x".repeat(1000);
         ingest_high_stakes_verb(
             &store,
             &board,
+            &fleet,
             &worker_id,
             "note",
             &json!({"channel": "project", "text": oversized}),
@@ -1043,6 +1077,77 @@ mod tests {
         assert_eq!(notes.len(), 1);
         let text = notes[0].payload["text"].as_str().unwrap();
         assert!(text.len() <= crate::board::NOTE_MAX_BYTES);
+    }
+
+    #[test]
+    fn note_verb_rejects_a_channel_the_session_never_joined() {
+        // Regression test for an audit finding: the hook-ingestion path originally
+        // wrote any `note` to the board regardless of the poster's own `channels`,
+        // unlike `fleet_note`'s MCP arm which gates on `on_channel`.
+        let (store, project_id, worker_id) = store_with_one_session("note_no_membership");
+        let board = crate::board::BoardState::default();
+        let fleet = crate::fleet::FleetState::default();
+        let res = ingest_high_stakes_verb(
+            &store,
+            &board,
+            &fleet,
+            &worker_id,
+            "note",
+            &json!({"channel": "project", "text": "hi"}),
+        );
+        assert!(res.is_err());
+        assert!(board
+            .query(&project_id, Some(crate::board::BoardKind::Note))
+            .is_empty());
+    }
+
+    #[test]
+    fn note_verb_enforces_rate_limit() {
+        // Regression test for an audit finding: only `fleet_note`'s MCP arm enforced
+        // MAX_NOTES_PER_MINUTE_PER_SESSION -- the hook-ingestion path had no volume
+        // throttle at all, letting a forged/buggy Tier-2 worker flood the board.
+        let (store, project_id, worker_id) = store_with_one_session("note_rate_limit");
+        store.set_session_trust(
+            &worker_id,
+            crate::store::SessionTrust {
+                channels: vec!["project".into()],
+                ..Default::default()
+            },
+        );
+        let board = crate::board::BoardState::default();
+        let fleet = crate::fleet::FleetState::default();
+        for i in 0..crate::fleet::MAX_NOTES_PER_MINUTE_PER_SESSION {
+            assert!(
+                ingest_high_stakes_verb(
+                    &store,
+                    &board,
+                    &fleet,
+                    &worker_id,
+                    "note",
+                    &json!({"channel": "project", "text": format!("note {i}")}),
+                )
+                .is_ok(),
+                "note {i} should be allowed"
+            );
+        }
+        let res = ingest_high_stakes_verb(
+            &store,
+            &board,
+            &fleet,
+            &worker_id,
+            "note",
+            &json!({"channel": "project", "text": "one too many"}),
+        );
+        assert!(
+            res.is_err(),
+            "note over the per-minute cap must be rejected"
+        );
+        assert_eq!(
+            board
+                .query(&project_id, Some(crate::board::BoardKind::Note))
+                .len(),
+            crate::fleet::MAX_NOTES_PER_MINUTE_PER_SESSION
+        );
     }
 
     // ---- §7.4: AGENTS.md mission block ----

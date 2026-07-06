@@ -640,6 +640,17 @@ pub(crate) fn shell_quote(s: &str) -> String {
 /// Note: a compound command passed as a single `cmd /K` argument that contains embedded
 /// double quotes is not fully robust under cmd's re-parse; normal (quote-free) sessions
 /// are the supported path -- see `build_script_win`.
+///
+/// cmd.exe expands `%VAR%` sequences during command-line parsing even *inside* double
+/// quotes -- quoting alone does not stop it. A mission/prompt string that happens to
+/// contain e.g. `%CONDUIT_OC_APIKEY%` would otherwise have that secret substituted into
+/// the literal, OS-visible process command line before the target CLI ever runs.
+/// `%` (and the caret used to escape it) are excluded from the "simple" bare charset
+/// above, so any such string already falls into this quoted branch. `^` must be escaped
+/// *before* `%` -- escaping `%` first would double the very carets meant to guard it,
+/// and an even number of carets in front of a `%` cancels the escape and lets it expand
+/// again (empirically verified against a real cmd.exe: `^^%FOO%` still substitutes,
+/// `^%FOO^%` does not, regardless of whether the text sits inside quotes).
 #[cfg(windows)]
 pub(crate) fn win_quote(s: &str) -> String {
     let simple = !s.is_empty()
@@ -648,7 +659,8 @@ pub(crate) fn win_quote(s: &str) -> String {
     if simple {
         s.to_string()
     } else {
-        format!("\"{}\"", s.replace('"', "\"\""))
+        let escaped = s.replace('^', "^^").replace('%', "^%");
+        format!("\"{}\"", escaped.replace('"', "\"\""))
     }
 }
 
@@ -979,6 +991,30 @@ mod tests {
         // Spaces force double-quoting; embedded quotes are doubled.
         assert_eq!(win_quote("hello world"), "\"hello world\"");
         assert_eq!(win_quote(r"C:\a b\h.json"), "\"C:\\a b\\h.json\"");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_quote_neutralizes_percent_expansion() {
+        // cmd.exe expands %VAR% even inside double quotes -- a mission/prompt string
+        // containing e.g. "%CONDUIT_OC_APIKEY%" must never reach the command line
+        // un-escaped. Verified empirically against a real cmd.exe (see the doc comment
+        // on win_quote): '^' before '%' blocks expansion; escaping '%' alone does not.
+        assert_eq!(
+            win_quote("leak %CONDUIT_OC_APIKEY% here"),
+            "\"leak ^%CONDUIT_OC_APIKEY^% here\""
+        );
+        // An attacker-supplied caret placed right before a '%' must not be able to
+        // cancel the escape by pairing up with it (an even number of carets in front
+        // of a '%' un-escapes it) -- caret must be escaped before percent is.
+        assert_eq!(
+            win_quote("leak ^%CONDUIT_OC_APIKEY% here"),
+            "\"leak ^^^%CONDUIT_OC_APIKEY^% here\""
+        );
+        assert_eq!(
+            win_quote("leak ^^%CONDUIT_OC_APIKEY% here"),
+            "\"leak ^^^^^%CONDUIT_OC_APIKEY^% here\""
+        );
     }
 
     #[cfg(windows)]

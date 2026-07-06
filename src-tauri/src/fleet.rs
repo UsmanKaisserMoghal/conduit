@@ -155,9 +155,11 @@ outcome -- the source of truth for \"is this worker done, and did it work\", not
 fleet_peek scrape. A missing fleet_results() entry means not-yet-reported, not failed; \
 tokens/confidence in a result are self-reported, never ground truth. You are nudged \
 automatically when a worker stops or needs input, so you do not need to poll fleet_list \
-on a timer. Tier matters here too: a Tier-2 worker (Codex, Gemini) still calls \
-fleet_result but never fleet_note; a Tier-3 worker (Antigravity) never calls fleet_result \
-at all -- its absence from fleet_results() is expected, not failure.
+on a timer. Tier matters here too: a Tier-2 worker (Codex) still calls fleet_result but \
+never fleet_note -- check fleet_capabilities()'s structuredResult field before assuming a \
+given Tier-2 agent has this wired up (Gemini is currently BLOCKED on this build, no \
+result path); a Tier-3 worker (Antigravity) never calls fleet_result at all -- its \
+absence from fleet_results() is expected, not failure.
 
 Efficiency hints (not hard rules): keep your own stable context (this persona, the \
 project's CLAUDE.md/AGENTS.md) byte-identical turn to turn so it stays cache-hit -- don't \

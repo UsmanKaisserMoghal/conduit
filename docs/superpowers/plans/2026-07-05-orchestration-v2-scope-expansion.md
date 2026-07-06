@@ -9,6 +9,12 @@
 > manual test pass. Short index: `claude_docs/feature-6-orchestration-v2.md`
 > (gitignored).
 >
+> **2026-07-06 post-implementation audit:** a fresh, independent code audit
+> (not a re-read of this doc's own claims) found and fixed 5 real defects,
+> including one Windows-only secret-leak path — see "Post-implementation audit
+> (2026-07-06)" near the end of this file for the full list. All fixes tested
+> and re-verified before the installer was rebuilt for the owner's test pass.
+>
 > Companion to `docs/superpowers/specs/2026-07-05-orchestration-v2-scope-expansion-design.md`.
 > Status: **accepted, supersedes the Phasing table and Phases 2-4 of the baseline
 > plan** (`docs/superpowers/plans/2026-07-04-orchestration-v2-plan.md`). Baseline
@@ -1122,3 +1128,88 @@ Each finding: what's wrong, concrete failure scenario, mitigation.
    the fallback code path once the spike passes once**; keep it, since a Codex
    CLI upgrade could regress either assumption later without Conduit's tests
    catching it (there's no CI against a live `codex` binary).
+
+---
+
+## Post-implementation audit (2026-07-06) — 5 real findings, all fixed
+
+Before rebuilding the installer for the owner's manual test pass, four independent
+audits (read-only code review, not self-assessment against this doc's own claims)
+were run against the implemented code: core security plumbing (Phase 0/1), adapter/
+worktree/pty spawn cross-platform correctness, mailbox/routing/persona/capability
+cards, and usage-meter/hooks cross-platform correctness. Commit
+`72e59ee`'s work (everything above this section) held up on all four counts it was
+checked against directly, but the audits surfaced five real, confirmed defects the
+plan's own acceptance checkboxes had missed. All five are fixed, tested, and
+verified (`cargo test`: 233 passing, up from 229; `cargo clippy`/`cargo fmt` clean
+against the same baseline used throughout this doc; `tsc --noEmit` and `pnpm build`
+both clean).
+
+1. **[Security, Windows-only, newly exploitable by this feature] `pty.rs`'s
+   `win_quote` didn't neutralize `%VAR%` expansion.** cmd.exe substitutes
+   `%VAR%` during command-line parsing even *inside* double quotes — verified
+   empirically against a real cmd.exe on this machine, including adversarial
+   inputs where the attacker pre-places a caret to try to cancel a naive fix.
+   Phase 2/3's new prompt-carrying paths (OpenCode's `--prompt`, Codex's mission
+   argument) can push LLM-composed/repo-derived text through this quoting on
+   Windows, so a mission string containing e.g. `%CONDUIT_OC_APIKEY%` could leak
+   that real secret into the visible OS process command line before the target
+   CLI ever ran. **Fixed:** `win_quote` now escapes `^` → `^^` *before* escaping
+   `%` → `^%` (order matters — escaping `%` first would let an attacker-supplied
+   caret cancel it back out). Verified against a live cmd.exe across plain and
+   adversarial inputs before writing the Rust fix; regression test
+   `win_quote_neutralizes_percent_expansion`.
+2. **[Security/robustness] The hook-channel `note` ingestion path (`hooks.rs`)
+   skipped both the channel-membership check and the
+   `MAX_NOTES_PER_MINUTE_PER_SESSION` rate limit that `fleet_note`'s MCP arm
+   enforces** — two independent audits caught this from different angles. A
+   Tier-2 worker's hook body (attacker-shaped if forged, per Audit Finding 2
+   above) could post to a channel it never joined, or flood the board at
+   unlimited rate, entirely bypassing SPEC-F's own guardrails on that one
+   ingress. **Fixed:** `ingest_high_stakes_verb` now checks `fleet.note_rate_ok`
+   and the poster's own `channels` membership for `note` events, mirroring the
+   MCP path's `on_channel` gate. New tests:
+   `note_verb_rejects_a_channel_the_session_never_joined`,
+   `note_verb_enforces_rate_limit`.
+3. **[Correctness/data-honesty] Gemini's capability card claimed
+   `"structuredResult": true` and `CONDUCTOR_PERSONA` said a Tier-2 worker
+   "(Codex, Gemini) still calls fleet_result"** — false: Gemini shipped BLOCKED
+   in Phase 4G with no result `HookRow` and an unchanged `build_invocation`, so
+   no code path can ever produce a Gemini `fleet_result`. A Conductor routing on
+   the card's own boolean (the exact thing invariant 9 exists to make
+   trustworthy) would spawn a Gemini worker expecting a hand-back that can never
+   arrive. **Fixed:** card flipped to `"structuredResult": false` with a code
+   comment on when to flip it back; persona line corrected to single out Codex
+   and explicitly flag Gemini as blocked. Regression test added to
+   `capability_cards_state_tier_2_3_asymmetry_explicitly`.
+4. **[Correctness] `SessionTrust` in `store.ts`/the `Session` interface had no
+   `effort` field, so every trust-menu action (Sidebar's "Share in project" and
+   "Mark sensitive") silently reset a session's `effort` to unset** via the
+   backend's intentional full-overwrite `set_session_trust` (the Rust side was
+   never at fault — `SessionTrust::default().effort == None`, exactly what a
+   TS object missing the field serializes to). **Fixed:** added `effort` to both
+   TS interfaces and threaded it through both Sidebar handlers, preserving the
+   session's current value the same way `modelTier`/`seedMemory` already were.
+5. **[Robustness, low severity] `board.rs`'s `query_notes` silently returned
+   every note in a channel — not an error, not empty — whenever its `since`
+   cursor didn't match any current record** (e.g. it aged out of the 500-record
+   per-project ring). A long-lived Conductor polling `fleet_inbox` incrementally
+   in a busy project couldn't distinguish "nothing new" from "your bookmark
+   expired" and would silently re-receive already-processed notes. **Fixed:**
+   an unresolvable `since` now returns empty. New test:
+   `query_notes_with_an_unresolvable_since_returns_empty_not_everything`.
+
+**Flagged, not fixed — genuinely low severity or already-scoped, left as
+documented debt rather than expanding this pass further:**
+- Two comment-accuracy nitpicks (`hooks.rs`'s "dropped entirely" phrasing
+  understates that `fleet.record` still writes a phantom status-map entry for
+  an unknown session before the ownership check runs; a `.conduit/` vs.
+  `.conduit\` doc-comment slash in `hooks.rs` around the Codex Windows script).
+  Wording only, no behavior change needed.
+- The phantom `FleetState` status-map entry itself (any local process that can
+  reach the hook port can grow that `HashMap` with arbitrary session ids) is
+  **pre-existing** (not introduced by this feature) and already covered by
+  Audit Finding 2's own scope line above (only `result`/`note` got an ownership
+  gate; every other verb, including the unconditional `fleet.record` mirror,
+  remains exactly as forgeable as before this expansion). Left as-is,
+  consistent with that already-agreed scope line.
