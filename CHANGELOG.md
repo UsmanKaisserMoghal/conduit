@@ -3,6 +3,36 @@
 All notable changes to Conduit are documented here. This project uses
 [semantic versioning](https://semver.org/).
 
+## 0.19.0 — 2026-07-28
+
+- **Added — Project colours.** Give a project a colour (right-click it in the sidebar →
+  Colour) and it carries that colour everywhere it appears: a stripe on the project row, a
+  dot on each of its sessions, and a chip in the tab strip of every pane showing one of its
+  sessions. The pane chip is the point — once several projects are open it tells you at a
+  glance which repo a terminal belongs to. Eight colours, tuned per theme; projects without
+  one look exactly as they did.
+- **Added — Focus Mode.** View → Focus Mode (⌥⌘F) hides the sidebar and the right panel
+  together, giving the whole window to your sessions. Turning it off restores exactly what
+  you had, so a panel you had deliberately hidden stays hidden.
+- **Added — Even Pane Sizes.** View → Even Pane Sizes (⌥⌘0) resets every pane in the
+  workspace to an equal share. Double-clicking the divider between two panes evens just
+  those two.
+- **Added — Reset Layout.** View → Reset Layout brings both panels back, restores their
+  default widths and evens the panes — the way out if the window ends up in an odd state.
+- **Changed — Pane dividers are easier to grab.** The draggable boundary between panes now
+  has a larger hit area (the visible line is unchanged) and highlights after a brief pause
+  rather than flashing as the pointer passes over it.
+
+## 0.18.1 — 2026-07-28
+
+- **Fixed — Conductor instructions reached workers truncated.** A task sent to a worker was
+  cut off at its first line break, so anything but a one-line instruction arrived incomplete
+  — and the objective, expected result and boundaries set for a worker never reached it at
+  all on some agents. Briefs are now handed over as a file the worker reads, so they arrive
+  whole regardless of length. Typing into a worker from the Conductor is also delivered as a
+  paste rather than as keystrokes, so multi-line messages no longer submit line by line or
+  get dropped part-way.
+
 ## 0.18.0 — 2026-07-24
 
 - **Added — Bundled formatter fallback.** Format Document now works even when a project has
