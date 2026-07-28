@@ -2287,17 +2287,24 @@ export const useStore = create<AppState>((set, get) => {
       set({ restoreSessionsOnOpen: v });
     },
 
+    // Toggling a dock by hand LEAVES Focus Mode (and drops its snapshot). Without this,
+    // ⌘B inside Focus Mode desyncs the two: `focusMode` would stay true while the sidebar
+    // is visible, and the later toggle-off would re-apply a stale snapshot and re-hide the
+    // panel the user had just asked for. An explicit dock action is the user overriding
+    // Focus Mode, so honour it and let the mode go.
     toggleSidebar: () =>
       set((s) => {
         const next = !s.sidebarCollapsed;
         writeSidebarCollapsed(next);
-        return { sidebarCollapsed: next };
+        focusModePrev = null;
+        return { sidebarCollapsed: next, focusMode: false };
       }),
     toggleRight: () =>
       set((s) => {
         const next = !s.rightCollapsed;
         writeRightCollapsed(next);
-        return { rightCollapsed: next };
+        focusModePrev = null;
+        return { rightCollapsed: next, focusMode: false };
       }),
     toggleFocusMode: () =>
       set((s) => {
