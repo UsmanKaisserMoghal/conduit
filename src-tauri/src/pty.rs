@@ -482,12 +482,15 @@ impl PtyManager {
             .sessions
             .get(session_id)
             .ok_or_else(|| "no such session".to_string())?;
-        let mut session = entry.lock().map_err(|_| "lock poisoned".to_string())?;
 
         // Bracketed paste only works if the foreground app enabled DECSET 2004.
         // Claude Code's TUI enables it, but a bare shell (shell_only) may not.
-        let use_bracketed =
-            !session.shell_only && (text.contains('\n') || text.contains('\r') || text.len() > 400);
+        // When non-bracketed fallback is used for shell_only sessions, \n is rewritten to \r, so
+        // multi-line text will execute line-by-line as shell input.
+        let use_bracketed = {
+            let session = entry.lock().map_err(|_| "lock poisoned".to_string())?;
+            !session.shell_only && (text.contains('\n') || text.contains('\r') || text.len() > 400)
+        };
 
         let payload = if use_bracketed {
             format!("\x1b[200~{text}\x1b[201~")
@@ -495,17 +498,27 @@ impl PtyManager {
             text.replace("\r\n", "\r").replace('\n', "\r")
         };
 
-        // Chunk payload into <= 1024-byte writes split on character boundaries.
-        for chunk in Self::chunk_payload(&payload, 1024) {
-            session
-                .writer
-                .write_all(chunk.as_bytes())
-                .map_err(|e| format!("write: {e}"))?;
-            session.writer.flush().map_err(|e| format!("flush: {e}"))?;
-        }
+        {
+            let mut session = entry.lock().map_err(|_| "lock poisoned".to_string())?;
+            // Chunk payload into <= 1024-byte writes split on character boundaries.
+            for chunk in Self::chunk_payload(&payload, 1024) {
+                session
+                    .writer
+                    .write_all(chunk.as_bytes())
+                    .map_err(|e| format!("write: {e}"))?;
+                session.writer.flush().map_err(|e| format!("flush: {e}"))?;
+            }
+        } // Drop session lock before sleeping so PTY output pump is not blocked
 
         // Delay the submit byte slightly (~50 ms) so it cannot race the paste.
         std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Re-acquire session lock to write submit \r; handle session disappearing during sleep.
+        let entry = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| "worker-not-running".to_string())?;
+        let mut session = entry.lock().map_err(|_| "lock poisoned".to_string())?;
 
         session
             .writer

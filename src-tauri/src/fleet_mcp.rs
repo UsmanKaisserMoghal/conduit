@@ -449,7 +449,13 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
             let delivery = fleet::plan_brief_delivery(&brief, &session.id);
             let initial_prompt = match delivery {
                 fleet::BriefDelivery::Inline(prompt) => prompt,
-                fleet::BriefDelivery::File { prompt, .. } => prompt,
+                fleet::BriefDelivery::File { prompt } => {
+                    if fleet::write_brief_file(&session.id, &brief).is_none() {
+                        fleet::fallback_inline_brief(&brief)
+                    } else {
+                        prompt
+                    }
+                }
             };
             // The frontend opens the tab (which spawns the PTY) and injects `initial_prompt`
             // as the worker's initial prompt — Rust can't mint a terminal Channel.

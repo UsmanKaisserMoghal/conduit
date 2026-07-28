@@ -267,7 +267,11 @@ pub fn compose_brief(
 }
 
 /// Write a worker session's brief text to a file in Conduit's data dir and return its path.
-/// Mirrors `write_persona_file`. Brief files persist in `data_dir()` alongside persona files.
+/// Mirrors `write_persona_file`. This `data_dir()` brief file is the primary delivery mechanism
+/// for all adapters (including Claude, which creates worktrees asynchronously and ignores `AGENTS.md`
+/// in favor of `CLAUDE.md`; contrast with `hooks::write_mission_context` which writes `AGENTS.md`
+/// for non-Claude adapters). Like `write_persona_file`, brief files persist in `data_dir()`
+/// without session cleanup.
 pub fn write_brief_file(session_id: &str, brief: &str) -> Option<String> {
     let path = crate::store::data_dir().join(format!("worker-brief-{session_id}.md"));
     std::fs::write(&path, brief).ok()?;
@@ -277,19 +281,36 @@ pub fn write_brief_file(session_id: &str, brief: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BriefDelivery {
     Inline(String),
-    File { path: String, prompt: String },
+    File { prompt: String },
 }
 
-/// Determine whether a mission brief can be delivered inline in the command line (short, single-line)
-/// or must be written to a brief file and referenced via initial prompt.
+/// Pure decision function: determines whether a mission brief can be delivered inline
+/// (short, single-line) or requires a brief file. Performs NO filesystem I/O.
 pub fn plan_brief_delivery(brief: &str, session_id: &str) -> BriefDelivery {
     if brief.len() <= 400 && !brief.contains('\n') && !brief.contains('\r') {
         BriefDelivery::Inline(brief.to_string())
-    } else if let Some(path) = write_brief_file(session_id, brief) {
-        let prompt = format!("Read the mission brief at {path} and follow it exactly.");
-        BriefDelivery::File { path, prompt }
     } else {
-        BriefDelivery::Inline(brief.to_string())
+        let path = crate::store::data_dir().join(format!("worker-brief-{session_id}.md"));
+        let prompt = format!(
+            "Read the mission brief at {} and follow it exactly.",
+            path.to_string_lossy()
+        );
+        BriefDelivery::File { prompt }
+    }
+}
+
+/// Safe fallback when writing a brief file fails: collapses runs of whitespace and newlines
+/// into a single space and truncates to the 400-char inline budget on character boundaries.
+pub fn fallback_inline_brief(brief: &str) -> String {
+    let collapsed = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() > 400 {
+        let mut end = 400;
+        while end > 0 && !collapsed.is_char_boundary(end) {
+            end -= 1;
+        }
+        collapsed[..end].to_string()
+    } else {
+        collapsed
     }
 }
 
@@ -922,14 +943,9 @@ mod tests {
         let multiline = "Line 1\nLine 2";
         let delivery1 = plan_brief_delivery(multiline, "session-124");
         match delivery1 {
-            BriefDelivery::File { path, prompt } => {
-                assert!(path.contains("worker-brief-session-124.md"));
-                assert_eq!(
-                    prompt,
-                    format!("Read the mission brief at {path} and follow it exactly.")
-                );
-                let content = std::fs::read_to_string(&path).unwrap();
-                assert_eq!(content, multiline);
+            BriefDelivery::File { prompt } => {
+                assert!(prompt.contains("worker-brief-session-124.md"));
+                assert!(prompt.starts_with("Read the mission brief at "));
             }
             _ => panic!("Expected File delivery for multiline brief"),
         }
@@ -937,12 +953,9 @@ mod tests {
         let long_brief = "a".repeat(401);
         let delivery2 = plan_brief_delivery(&long_brief, "session-125");
         match delivery2 {
-            BriefDelivery::File { path, prompt } => {
-                assert!(path.contains("worker-brief-session-125.md"));
-                assert_eq!(
-                    prompt,
-                    format!("Read the mission brief at {path} and follow it exactly.")
-                );
+            BriefDelivery::File { prompt } => {
+                assert!(prompt.contains("worker-brief-session-125.md"));
+                assert!(prompt.starts_with("Read the mission brief at "));
             }
             _ => panic!("Expected File delivery for >400 char brief"),
         }
@@ -966,5 +979,17 @@ mod tests {
         assert!(!brief_minimal.contains("## Objective"));
         assert!(!brief_minimal.contains("## Expected result"));
         assert!(!brief_minimal.contains("## Boundaries"));
+    }
+
+    #[test]
+    fn fallback_inline_brief_collapses_whitespace_and_truncates_safely() {
+        let multiline = "Line 1\n\n  Line 2  \n\tLine 3";
+        let fallback = fallback_inline_brief(multiline);
+        assert_eq!(fallback, "Line 1 Line 2 Line 3");
+
+        let long_multiline = "word ".repeat(100);
+        let fallback_long = fallback_inline_brief(&long_multiline);
+        assert!(fallback_long.len() <= 400);
+        assert!(!fallback_long.contains('\n'));
     }
 }
