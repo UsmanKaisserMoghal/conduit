@@ -273,7 +273,18 @@ pub struct Project {
     /// flips this on). `#[serde(default)]` so legacy state (no field) loads as `false`.
     #[serde(default)]
     pub board_enabled: bool,
+    /// Project colour token name (one of `PROJECT_COLORS`, e.g. "teal"), or `None` for no
+    /// colour. Never a hex -- the frontend theme maps it via `var(--proj-<name>)`.
+    /// `#[serde(default)]` so legacy state (no field) loads as `None`.
+    #[serde(default)]
+    pub color: Option<String>,
 }
+
+/// Valid project colour token names. Mirrors `PROJECT_COLORS` in `src/themes.ts`; a colour
+/// outside this set is rejected before it can poison state into referencing a missing CSS var.
+pub const PROJECT_COLORS: [&str; 8] = [
+    "gray", "red", "amber", "green", "teal", "blue", "violet", "pink",
+];
 
 /// A registered agent account: a profile dir that holds its own credentials (a `.claude`
 /// dir, whose profile root may ALSO carry a `.gemini/antigravity-cli` agy login). Selecting
@@ -600,6 +611,7 @@ impl Store {
             layout: None,
             default_accounts: HashMap::new(),
             board_enabled: false,
+            color: None,
         };
         let mut projects = self.projects.lock().unwrap_or_else(|e| e.into_inner());
         projects.push(project.clone());
@@ -620,6 +632,24 @@ impl Store {
             project.name = name;
         }
         self.save(&projects);
+    }
+
+    /// Set (`Some`) or clear (`None`) a project's colour token. An invalid token name is
+    /// rejected (state left unchanged) so a bad value cannot reference a missing CSS var.
+    /// Returns false for an unknown project id or an invalid colour.
+    pub fn set_project_color(&self, project_id: &str, color: Option<String>) -> bool {
+        if let Some(c) = &color {
+            if !PROJECT_COLORS.contains(&c.as_str()) {
+                return false;
+            }
+        }
+        let mut projects = self.projects.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(project) = projects.iter_mut().find(|p| p.id == project_id) else {
+            return false;
+        };
+        project.color = color;
+        self.save(&projects);
+        true
     }
 
     /// Move a project to `to_index` in the sidebar order. `to_index` is the insertion
@@ -1425,6 +1455,40 @@ mod tests {
         let order: Vec<_> = store.list().iter().map(|p| p.id.clone()).collect();
         assert_eq!(order, vec![a.id, c.id, b.id]);
         assert!(!store.reorder_project("nope", 0));
+    }
+
+    #[test]
+    fn project_without_color_field_deserializes() {
+        // A project persisted before `color` existed must load with `color: None`.
+        let json = r#"{"id":"p1","name":"old","path":"/repo"}"#;
+        let p: Project = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(p.color, None, "missing color must default to None");
+    }
+
+    #[test]
+    fn set_project_color_validates_token() {
+        let dir = temp_dir("proj_color");
+        let store = Store::for_test(&dir);
+        let p = store.add_project("/repo".into());
+        // A valid token is stored.
+        assert!(store.set_project_color(&p.id, Some("teal".into())));
+        assert_eq!(
+            store.list()[0].color.as_deref(),
+            Some("teal"),
+            "valid token persists"
+        );
+        // An invalid token is rejected and leaves the previous value untouched.
+        assert!(!store.set_project_color(&p.id, Some("chartreuse".into())));
+        assert_eq!(
+            store.list()[0].color.as_deref(),
+            Some("teal"),
+            "invalid token must not overwrite state"
+        );
+        // None clears the colour.
+        assert!(store.set_project_color(&p.id, None));
+        assert_eq!(store.list()[0].color, None, "None clears the colour");
+        // Unknown project id is a no-op returning false.
+        assert!(!store.set_project_color("nope", Some("red".into())));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { NewSessionDialog } from "./NewSessionDialog";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
@@ -25,6 +25,7 @@ import {
   GitBranchIcon,
 } from "./Icons";
 import { AgentGlyph } from "./AgentGlyph";
+import { PROJECT_COLORS } from "../themes";
 import { ThemeSwitcher } from "./ThemeSwitcher";
 import { ClaudeStatusPill } from "./ClaudeStatusPill";
 import { UsagePanel } from "./UsagePanel";
@@ -215,7 +216,12 @@ function ProjectBlock({ project }: { project: Project }) {
       }}
     >
       <div
-        className="project-head"
+        className={`project-head${project.color ? " has-colour" : ""}`}
+        style={
+          project.color
+            ? ({ "--proj-current": `var(--proj-${project.color})` } as CSSProperties)
+            : undefined
+        }
         role="button"
         aria-expanded={!collapsed}
         title={collapsed ? "Expand project" : "Collapse project"}
@@ -395,6 +401,13 @@ function SessionRow({
         });
       }}
     >
+      {project.color && (
+        <span
+          className="proj-dot"
+          style={{ background: `var(--proj-${project.color})` }}
+          title={`${project.name} · ${project.color}`}
+        />
+      )}
       <AgentGlyph id={session.agent} size={14} />
       {session.role === "conductor" && (
         <span className="conductor-chip" title="Conductor — orchestrates this project">
@@ -578,12 +591,15 @@ function SessionContextMenu() {
   const privateMode = useStore((s) => s.privateMode);
   const accounts = useStore((s) => s.accounts);
   const setSessionAccount = useStore((s) => s.setSessionAccount);
+  const setProjectColor = useStore((s) => s.setProjectColor);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [colourOpen, setColourOpen] = useState(false);
 
-  // Reset the inline account expander whenever the menu target changes.
+  // Reset the inline expanders whenever the menu target (session or project) changes.
   useEffect(() => {
     setAccountOpen(false);
-  }, [menu?.sessionId]);
+    setColourOpen(false);
+  }, [menu?.sessionId, menu?.projectId]);
 
   useEffect(() => {
     if (!menu) return;
@@ -621,6 +637,38 @@ function SessionContextMenu() {
         >
           Open board
         </button>
+        <button
+          onClick={() => setColourOpen((v) => !v)}
+          title="Give this project a colour to tell its panes apart at a glance"
+        >
+          Colour{project?.color ? `: ${project.color}` : ""} {colourOpen ? "▾" : "▸"}
+        </button>
+        {colourOpen && (
+          <div className="context-submenu colour-swatches">
+            <button
+              className={`colour-swatch none${!project?.color ? " sel" : ""}`}
+              aria-label="No colour"
+              title="No colour"
+              onClick={() => {
+                void setProjectColor(menu.projectId, null);
+                closeMenu();
+              }}
+            />
+            {PROJECT_COLORS.map((c) => (
+              <button
+                key={c}
+                className={`colour-swatch${project?.color === c ? " sel" : ""}`}
+                style={{ background: `var(--proj-${c})` }}
+                aria-label={c}
+                title={c}
+                onClick={() => {
+                  void setProjectColor(menu.projectId, c);
+                  closeMenu();
+                }}
+              />
+            ))}
+          </div>
+        )}
         <button
           className="danger"
           onClick={() => {

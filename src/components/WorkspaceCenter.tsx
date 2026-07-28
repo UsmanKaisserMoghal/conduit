@@ -229,7 +229,18 @@ export function WorkspaceCenter({
               className="group-divider"
               key={"div-" + g.id}
               style={{ left: `${geom[i + 1].left}%` }}
+              title="Drag to resize · double-click to even"
               onMouseDown={(e) => startDrag(e, i)}
+              onDoubleClick={() => {
+                // Even the two panes this divider separates: split their combined
+                // weight equally. Scoped to boundary i (groups i and i+1).
+                if (!layout || !projectId) return;
+                const w = [...layout.weights];
+                const avg = (w[i] + w[i + 1]) / 2;
+                w[i] = avg;
+                w[i + 1] = avg;
+                setGroupWeights(projectId, w);
+              }}
             />
           ))}
 
@@ -432,6 +443,21 @@ function GroupTabStrip({
         commitDrop();
       }}
     >
+      {/* Project colour carrier 3 (design 5.1): per-pane project identity. Shows colour + name
+          when the pane is full width, degrades to the colour dot alone when split — mirroring
+          how the VS Code button degrades by soloGroup. Absent for uncoloured projects. */}
+      {project.color && (
+        <span
+          className={`proj-chip${soloGroup ? "" : " narrow"}`}
+          title={`${project.name} · ${project.color}`}
+        >
+          <span
+            className="proj-chip-dot"
+            style={{ background: `var(--proj-${project.color})` }}
+          />
+          {soloGroup && <span className="proj-chip-name">{project.name}</span>}
+        </span>
+      )}
       {group.tabs.map((t, i) => (
         <Fragment key={t.ref}>
           {caretIndex === i && <span className="tab-caret" />}

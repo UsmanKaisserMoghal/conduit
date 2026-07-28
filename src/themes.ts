@@ -4,6 +4,23 @@ import type { CSSProperties } from "react";
 export type ThemeId = "warm-near-black" | "warm-dim" | "warm-light";
 export type ThemePref = ThemeId | "auto";
 
+/**
+ * The fixed project-colour palette (design 5.2). State stores the token *name*;
+ * each theme maps it to a `--proj-<name>` CSS var, so `var(--proj-${color})` is the
+ * only lookup and no hex ever lands in project state.
+ */
+export const PROJECT_COLORS = [
+  "gray",
+  "red",
+  "amber",
+  "green",
+  "teal",
+  "blue",
+  "violet",
+  "pink",
+] as const;
+export type ProjectColor = (typeof PROJECT_COLORS)[number];
+
 export interface Theme {
   id: ThemeId;
   label: string;
@@ -89,6 +106,15 @@ export const THEMES: Record<ThemeId, Theme> = {
       "--hover": "rgba(255,255,255,0.03)",
       "--tag-chip-bg": "#20271a",
       "--tag-chip-text": "#88b07c",
+      // Project colours — seeded from gitLanes, tuned to read on this near-black bg.
+      "--proj-gray": "#8f867d",
+      "--proj-red": "#c97a72",
+      "--proj-amber": "#c2a063",
+      "--proj-green": "#88b07c",
+      "--proj-teal": "#7fa6a0",
+      "--proj-blue": "#7d9ec9",
+      "--proj-violet": "#9c8bd0",
+      "--proj-pink": "#c88bab",
     },
     terminal: {
       background: "#151110", foreground: "#d2ccc4", cursor: "#ce8a6e",
@@ -131,6 +157,15 @@ export const THEMES: Record<ThemeId, Theme> = {
       "--hover": "rgba(255,255,255,0.03)",
       "--tag-chip-bg": "#28321d",
       "--tag-chip-text": "#8fb37f",
+      // Project colours — slightly brighter than near-black to hold on the dimmer bg.
+      "--proj-gray": "#9a9086",
+      "--proj-red": "#ce8079",
+      "--proj-amber": "#c8a667",
+      "--proj-green": "#8fb37f",
+      "--proj-teal": "#86ada6",
+      "--proj-blue": "#85a6d0",
+      "--proj-violet": "#a796d8",
+      "--proj-pink": "#cd93b4",
     },
     terminal: {
       background: "#211d1a", foreground: "#d8d2ca", cursor: "#d2906f",
@@ -173,6 +208,15 @@ export const THEMES: Record<ThemeId, Theme> = {
       "--hover": "rgba(0,0,0,0.04)",
       "--tag-chip-bg": "#dfe7d2",
       "--tag-chip-text": "#4f6a3f",
+      // Project colours — darker & more saturated so a 3px stripe stays visible on light.
+      "--proj-gray": "#7a7169",
+      "--proj-red": "#b04a42",
+      "--proj-amber": "#8f6a25",
+      "--proj-green": "#5d7c4d",
+      "--proj-teal": "#3f7a72",
+      "--proj-blue": "#3f5f9e",
+      "--proj-violet": "#6a55b0",
+      "--proj-pink": "#a64d7e",
     },
     terminal: {
       background: "#f6f1e9", foreground: "#41382f", cursor: "#b5613f",
