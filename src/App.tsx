@@ -49,6 +49,10 @@ function runEditorAction(id: string): void {
   }
 }
 
+// Default dock widths (match the useState fallbacks below). Used by View → Reset Layout.
+const DEFAULT_SIDEBAR_W = 232;
+const DEFAULT_RIGHT_W = 340;
+
 export default function App() {
   // Poll Claude + agy usage at the app root so it refreshes for every account regardless of
   // which agent is selected or whether the sidebar is collapsed (both would unmount a
@@ -244,6 +248,20 @@ export default function App() {
           break;
         case "toggle-right":
           st.toggleRight();
+          break;
+        case "focus-mode":
+          st.toggleFocusMode();
+          break;
+        case "even-panes":
+          if (st.selectedProjectId) st.evenGroupWeights(st.selectedProjectId);
+          break;
+        case "reset-layout":
+          st.resetLayout(st.selectedProjectId);
+          // Dock widths are App-local React state — reset them to their defaults here.
+          localStorage.setItem("conduit.sidebarWidth", String(DEFAULT_SIDEBAR_W));
+          localStorage.setItem("conduit.rightWidth", String(DEFAULT_RIGHT_W));
+          setSidebarWidth(DEFAULT_SIDEBAR_W);
+          setRightWidth(DEFAULT_RIGHT_W);
           break;
         case "save": {
           const layout = st.selectedProjectId ? st.layouts[st.selectedProjectId] : undefined;
@@ -446,7 +464,7 @@ export default function App() {
   const MAX_W = 720;
   const [rightWidth, setRightWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem("conduit.rightWidth"));
-    return saved >= MIN_W && saved <= MAX_W ? saved : 340;
+    return saved >= MIN_W && saved <= MAX_W ? saved : DEFAULT_RIGHT_W;
   });
   const widthRef = useRef(rightWidth);
   const [dragging, setDragging] = useState(false);
@@ -478,7 +496,7 @@ export default function App() {
   const SB_MAX = 420;
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem("conduit.sidebarWidth"));
-    return saved >= SB_MIN && saved <= SB_MAX ? saved : 232;
+    return saved >= SB_MIN && saved <= SB_MAX ? saved : DEFAULT_SIDEBAR_W;
   });
   const sidebarWidthRef = useRef(sidebarWidth);
   const [sidebarDragging, setSidebarDragging] = useState(false);

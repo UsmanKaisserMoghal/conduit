@@ -130,6 +130,14 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let toggle_right = MenuItemBuilder::with_id("toggle-right", "Toggle Right Panel")
         .accelerator("CmdOrCtrl+Alt+B")
         .build(app)?;
+    let focus_mode = MenuItemBuilder::with_id("focus-mode", "Focus Mode")
+        .accelerator("CmdOrCtrl+Alt+F")
+        .build(app)?;
+    let even_panes = MenuItemBuilder::with_id("even-panes", "Even Pane Sizes")
+        .accelerator("CmdOrCtrl+Alt+0")
+        .build(app)?;
+    // No accelerator: this is the deliberate "get me unstuck" escape hatch, not a hotkey.
+    let reset_layout = MenuItemBuilder::with_id("reset-layout", "Reset Layout").build(app)?;
     let theme_auto = MenuItemBuilder::with_id("theme:auto", "Auto").build(app)?;
     let theme_warm_light = MenuItemBuilder::with_id("theme:warm-light", "Warm Light").build(app)?;
     let theme_warm_dim = MenuItemBuilder::with_id("theme:warm-dim", "Warm Dim").build(app)?;
@@ -168,6 +176,10 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let view_menu = SubmenuBuilder::new(app, "View")
         .item(&toggle_sidebar)
         .item(&toggle_right)
+        .item(&focus_mode)
+        .separator()
+        .item(&even_panes)
+        .item(&reset_layout)
         .separator()
         .item(&toggle_diff)
         .separator()

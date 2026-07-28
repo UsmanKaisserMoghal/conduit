@@ -689,6 +689,11 @@ fn reorder_project(project_id: String, to_index: usize, store: State<Arc<Store>>
 }
 
 #[tauri::command]
+fn set_project_color(project_id: String, color: Option<String>, store: State<Arc<Store>>) {
+    store.set_project_color(&project_id, color);
+}
+
+#[tauri::command]
 fn reorder_session(
     project_id: String,
     session_id: String,
@@ -1551,6 +1556,7 @@ pub fn run() {
             rename_session,
             rename_project,
             reorder_project,
+            set_project_color,
             reorder_session,
             conductor_confirm_response,
             set_project_layout,

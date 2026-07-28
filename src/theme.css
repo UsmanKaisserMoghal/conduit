@@ -132,24 +132,29 @@ button {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 7px;
-  transform: translateX(-3.5px);
+  /* 10px transparent hit area (was 7px) — easier to grab, but purely a target: the
+     visible line stays 1px so the workspace never shows a gutter. */
+  width: 10px;
+  transform: translateX(-5px);
   cursor: col-resize;
   z-index: 6;
 }
 .group-divider::after {
   content: "";
   position: absolute;
-  left: 3px;
+  left: 4.5px;
   top: 0;
   bottom: 0;
   width: 1px;
   background: var(--border);
+  /* No delay on the way out, so releasing/leaving clears the tint at once. */
+  transition: background 0.1s ease;
 }
 .group-divider:hover::after {
-  left: 2.5px;
-  width: 2px;
+  /* Accent tint on hover — line width unchanged (stays 1px). The ~120ms delay means
+     a cursor merely passing across the divider does not flash it. */
   background: var(--accent);
+  transition: background 0.1s ease 0.12s;
 }
 
 /* Directional drop overlay over a pane's body while a tab is being dragged. It is a
@@ -284,6 +289,31 @@ button {
 
 .project-head:hover {
   background: var(--hover);
+}
+
+/* Project colour carrier 1: a 3px stripe on the left edge (design 5.1). Absolutely
+   positioned so uncoloured rows keep their exact metrics (no reserved gutter). */
+.project-head.has-colour {
+  position: relative;
+}
+.project-head.has-colour::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 3px;
+  bottom: 3px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--proj-current);
+}
+
+/* Project colour carrier 2: a small leading dot on each session row. Sits opposite the
+   trailing status dot (.dot running/.dot done) so the two never collide. */
+.proj-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
 }
 
 .project-head .name {
@@ -1270,6 +1300,38 @@ button {
   flex: 1 1 auto;
   align-self: stretch;
   min-width: 12px;
+}
+
+/* Per-pane project identity chip (colour carrier 3). Leading, before the tabs. */
+.proj-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  align-self: center;
+  margin-right: 6px;
+  padding: 2px 7px 2px 6px;
+  border-radius: 10px;
+  background: var(--hover);
+  font-size: 11px;
+  color: var(--text-mid);
+  max-width: 160px;
+  overflow: hidden;
+}
+.proj-chip.narrow {
+  padding: 2px;
+  background: transparent;
+}
+.proj-chip-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.proj-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tab-strip .cwd {
@@ -3026,6 +3088,44 @@ button {
 }
 .context-menu button.sel {
   color: var(--accent, var(--text-bright));
+}
+
+/* ---- Project colour swatches (Sidebar project menu) ---- */
+.context-submenu.colour-swatches {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 6px;
+}
+.colour-swatch {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  box-shadow: none;
+  transition: transform 0.08s;
+}
+.colour-swatch:hover {
+  transform: scale(1.15);
+}
+/* The "None" swatch reads as empty: panel background with a diagonal slash. */
+.colour-swatch.none {
+  background:
+    linear-gradient(
+      135deg,
+      transparent 45%,
+      var(--text-dim) 45%,
+      var(--text-dim) 55%,
+      transparent 55%
+    ),
+    var(--panel-bg);
+}
+/* Selected swatch gets a ring, not just a checkmark (design task 3). */
+.colour-swatch.sel {
+  outline: 2px solid var(--text-bright);
+  outline-offset: 2px;
 }
 
 /* ---- Agent detection list (shared by Settings + Onboarding) ---- */

@@ -214,6 +214,11 @@ export interface Project {
   layout?: ProjectLayout | null;
   /** Per-agent default account for this project's sessions (beats the global default). */
   defaultAccounts?: DefaultAccounts;
+  /**
+   * Project colour token name (one of `PROJECT_COLORS`), or null/undefined for none.
+   * Never a hex — the active theme maps it via `var(--proj-<color>)`.
+   */
+  color?: string | null;
 }
 
 // ---- Task board (Conductor board) ----
@@ -481,6 +486,11 @@ function readRightCollapsed(): boolean {
 function writeRightCollapsed(v: boolean): void {
   try { localStorage.setItem(RIGHT_COLLAPSED_KEY, v ? "1" : "0"); } catch { /* quota — non-fatal */ }
 }
+
+// Dock collapse states captured when Focus Mode is entered, so toggling it off restores
+// exactly what the user had (never reveals a deliberately hidden panel). Focus Mode is
+// ephemeral, so this lives in memory only — a restart drops back to the real prefs.
+let focusModePrev: { sidebar: boolean; right: boolean } | null = null;
 
 // Editor UX prefs (native View menu). Same localStorage pattern as the collapse flags;
 // fontZoom follows the width prefs' validate-else-default idiom (never clamp a bad read).
@@ -808,6 +818,16 @@ interface AppState {
    *  keep-alive shell terminal; never conditionally unmount it). */
   rightCollapsed: boolean;
   toggleRight: () => void;
+  /** Focus Mode (View → Focus Mode, ⌥⌘F): hide BOTH docks for the whole window.
+   *  Ephemeral (not persisted). Derived, not destructive — toggling off restores the
+   *  exact sidebar/right collapse states from before it was turned on, so it never
+   *  reveals a panel the user had deliberately hidden. */
+  focusMode: boolean;
+  toggleFocusMode: () => void;
+  /** View → Reset Layout: show both docks, clear Focus Mode, and even the given project's
+   *  panes. The escape hatch back from any odd state. Dock *widths* are App-local React
+   *  state, so App.tsx resets those alongside calling this. */
+  resetLayout: (projectId: string | null) => void;
   /** Non-persisted ephemeral UI: Settings dialog, hosted at the App root so it still
    *  opens when the sidebar is collapsed. */
   showSettings: boolean;
@@ -912,6 +932,8 @@ interface AppState {
   renameSession: (projectId: string, sessionId: string, name: string) => Promise<void>;
   /** Rename a project's display label only (not the directory on disk). */
   renameProject: (projectId: string, name: string) => Promise<void>;
+  /** Set (or clear, with null) a project's colour token; persisted, optimistic. */
+  setProjectColor: (projectId: string, color: string | null) => Promise<void>;
   /** Move a project / session in the sidebar. `toIndex` is the insertion index in the
    *  list WITHOUT the moved item (sessions reorder within their own project only). */
   reorderProject: (projectId: string, toIndex: number) => Promise<void>;
@@ -942,6 +964,8 @@ interface AppState {
   ) => void;
   splitTab: (projectId: string, ref: string, targetGroupId: string, side: "left" | "right") => void;
   setGroupWeights: (projectId: string, weights: number[]) => void;
+  /** Set every pane weight to 1/N (View → Even Pane Sizes, ⌥⌘0). */
+  evenGroupWeights: (projectId: string) => void;
   /** Open a file tab. `preview: true` opens transiently: it replaces the active
    *  group's current preview tab; a later explicit open (or an edit) pins it.
    *  `reveal` is a one-shot scroll target (terminal path-click's :line:col). */
@@ -1140,6 +1164,7 @@ export const useStore = create<AppState>((set, get) => {
     restoreSessionsOnOpen: readRestoreSessionsOnOpen(),
     sidebarCollapsed: readSidebarCollapsed(),
     rightCollapsed: readRightCollapsed(),
+    focusMode: false,
     showSettings: false,
     settingsTab: "agents",
     menu: null,
@@ -1637,6 +1662,17 @@ export const useStore = create<AppState>((set, get) => {
         return { projects };
       });
       await invoke("reorder_project", { projectId, toIndex }).catch(() => {});
+    },
+
+    setProjectColor: async (projectId, color) => {
+      // Optimistic-then-persist (mirrors reorderProject): a persist failure only costs
+      // the colour on next launch, never the project. Rust validates the token name.
+      set((s) => ({
+        projects: s.projects.map((p) =>
+          p.id === projectId ? { ...p, color } : p,
+        ),
+      }));
+      await invoke("set_project_color", { projectId, color }).catch(() => {});
     },
 
     reorderSession: async (projectId, sessionId, toIndex) => {
@@ -2236,6 +2272,13 @@ export const useStore = create<AppState>((set, get) => {
         return l;
       }),
 
+    evenGroupWeights: (projectId) =>
+      applyLayout(projectId, (l) => {
+        const n = l.groups.length || 1;
+        l.weights = l.groups.map(() => 1 / n);
+        return l;
+      }),
+
     setTopTab: (t) => set({ topTab: t }),
     setBottomTab: (t) => set({ bottomTab: t }),
 
@@ -2256,6 +2299,30 @@ export const useStore = create<AppState>((set, get) => {
         writeRightCollapsed(next);
         return { rightCollapsed: next };
       }),
+    toggleFocusMode: () =>
+      set((s) => {
+        if (!s.focusMode) {
+          // Entering: snapshot the current dock states, then hide both. We deliberately
+          // do NOT persist these collapses — Focus Mode is ephemeral, so a restart drops
+          // back to the user's real preference instead of a stuck all-hidden window.
+          focusModePrev = { sidebar: s.sidebarCollapsed, right: s.rightCollapsed };
+          return { focusMode: true, sidebarCollapsed: true, rightCollapsed: true };
+        }
+        // Leaving: restore the snapshot exactly (falling back to both-shown if somehow
+        // missing), so a panel the user had hidden before Focus Mode stays hidden.
+        const prev = focusModePrev ?? { sidebar: false, right: false };
+        focusModePrev = null;
+        return { focusMode: false, sidebarCollapsed: prev.sidebar, rightCollapsed: prev.right };
+      }),
+    resetLayout: (projectId) => {
+      // Show both docks and drop out of Focus Mode; persist the un-collapse so a restart
+      // agrees with what the user now sees.
+      focusModePrev = null;
+      writeSidebarCollapsed(false);
+      writeRightCollapsed(false);
+      set({ focusMode: false, sidebarCollapsed: false, rightCollapsed: false });
+      if (projectId) get().evenGroupWeights(projectId);
+    },
     setShowSettings: (v) => set({ showSettings: v }),
     setSettingsTab: (t) => set({ settingsTab: t }),
 
