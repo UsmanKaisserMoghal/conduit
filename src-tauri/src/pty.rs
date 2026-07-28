@@ -128,6 +128,9 @@ struct PtySession {
     /// out to remote (mobile-bridge) subscribers and new subscriptions are refused. Kept as an
     /// atomic so marking a *running* session sensitive can cut its remote stream immediately.
     suppress_remote: Arc<AtomicBool>,
+    /// Whether this session is a bare interactive shell rather than an agent TUI.
+    /// Bracketed paste is disabled for bare shells as they may not enable DECSET 2004.
+    shell_only: bool,
 }
 
 #[derive(Default)]
@@ -368,6 +371,7 @@ impl PtyManager {
                 size: Arc::new((AtomicU16::new(cols), AtomicU16::new(rows))),
                 output,
                 suppress_remote: suppress_flag,
+                shell_only,
             }),
         );
 
@@ -469,6 +473,82 @@ impl PtyManager {
             .map_err(|e| format!("write: {e}"))?;
         session.writer.flush().map_err(|e| format!("flush: {e}"))?;
         Ok(())
+    }
+
+    /// Deliver text to a session PTY using bracketed paste (if an agent session),
+    /// chunked writes (<= 1024 bytes on char boundaries), and a separately-timed submit `\r`.
+    pub fn write_pasted(&self, session_id: &str, text: &str) -> Result<(), String> {
+        let entry = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| "no such session".to_string())?;
+
+        // Bracketed paste only works if the foreground app enabled DECSET 2004.
+        // Claude Code's TUI enables it, but a bare shell (shell_only) may not.
+        // When non-bracketed fallback is used for shell_only sessions, \n is rewritten to \r, so
+        // multi-line text will execute line-by-line as shell input.
+        let use_bracketed = {
+            let session = entry.lock().map_err(|_| "lock poisoned".to_string())?;
+            !session.shell_only && (text.contains('\n') || text.contains('\r') || text.len() > 400)
+        };
+
+        let payload = if use_bracketed {
+            format!("\x1b[200~{text}\x1b[201~")
+        } else {
+            text.replace("\r\n", "\r").replace('\n', "\r")
+        };
+
+        {
+            let mut session = entry.lock().map_err(|_| "lock poisoned".to_string())?;
+            // Chunk payload into <= 1024-byte writes split on character boundaries.
+            for chunk in Self::chunk_payload(&payload, 1024) {
+                session
+                    .writer
+                    .write_all(chunk.as_bytes())
+                    .map_err(|e| format!("write: {e}"))?;
+                session.writer.flush().map_err(|e| format!("flush: {e}"))?;
+            }
+        } // Drop session lock before sleeping so PTY output pump is not blocked
+
+        // Delay the submit byte slightly (~50 ms) so it cannot race the paste.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Re-acquire session lock to write submit \r; handle session disappearing during sleep.
+        let entry = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| "worker-not-running".to_string())?;
+        let mut session = entry.lock().map_err(|_| "lock poisoned".to_string())?;
+
+        session
+            .writer
+            .write_all(b"\r")
+            .map_err(|e| format!("write: {e}"))?;
+        session.writer.flush().map_err(|e| format!("flush: {e}"))?;
+
+        Ok(())
+    }
+
+    /// Chunk payload string into slices of at most `max_bytes` bytes, splitting only on UTF-8 char boundaries.
+    pub fn chunk_payload(payload: &str, max_bytes: usize) -> Vec<&str> {
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < payload.len() {
+            let mut end = (start + max_bytes).min(payload.len());
+            while end > start && !payload.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start {
+                end = payload[start..]
+                    .char_indices()
+                    .nth(1)
+                    .map(|(idx, _)| start + idx)
+                    .unwrap_or(payload.len());
+            }
+            chunks.push(&payload[start..end]);
+            start = end;
+        }
+        chunks
     }
 
     /// Recent (ANSI-stripped) terminal output for a session, for `fleet_peek`.
@@ -1257,5 +1337,51 @@ mod tests {
             &*adapter, "sid-1", None, None, None, None, None, None, None, None, None, None,
         );
         assert!(!without_plugin.contains("--plugin-dir"), "{without_plugin}");
+    }
+
+    #[test]
+    fn chunking_splits_utf8_without_corrupting_characters() {
+        let text = "こんにちは 🚀 World! ".repeat(100);
+        let chunks = PtyManager::chunk_payload(&text, 20);
+        let mut reconstructed = String::new();
+        for chunk in chunks {
+            assert!(std::str::from_utf8(chunk.as_bytes()).is_ok());
+            reconstructed.push_str(chunk);
+        }
+        assert_eq!(reconstructed, text);
+    }
+
+    #[test]
+    fn build_script_win_never_receives_multiline_prompt_via_planned_delivery() {
+        let multiline_brief = "Implement feature X\n\n- Step 1\n- Step 2\n- Step 3";
+        let delivery = crate::fleet::plan_brief_delivery(multiline_brief, "test-win-prompt");
+        let initial_prompt = match delivery {
+            crate::fleet::BriefDelivery::Inline(p) => p,
+            crate::fleet::BriefDelivery::File { prompt, .. } => prompt,
+        };
+        assert!(!initial_prompt.contains('\n'));
+        assert!(!initial_prompt.contains('\r'));
+
+        #[cfg(windows)]
+        {
+            let adapter = crate::agent::ClaudeAdapter;
+            let script = build_script_win(
+                &adapter,
+                "test-win-prompt",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&initial_prompt),
+                None,
+                None,
+                None,
+                None,
+            );
+            assert!(!script.contains('\n'));
+            assert!(!script.contains('\r'));
+            assert!(script.contains("Read the mission brief at"));
+        }
     }
 }

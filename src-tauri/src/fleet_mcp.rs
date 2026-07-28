@@ -425,6 +425,9 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
                 ctx.store
                     .set_session_account(&session.id, Some(account_id.to_string()));
             }
+            let objective = args.get("objective").and_then(|v| v.as_str());
+            let output_shape = args.get("outputShape").and_then(|v| v.as_str());
+            let boundaries = args.get("boundaries").and_then(|v| v.as_str());
             // SPEC-C: record the mission brief so peers can see what this worker was set
             // out to do (fleet_roster, Phase 7) even before it reports back. `objective`
             // falls back to `task` so an older/plain fleet_spawn call still yields *some*
@@ -433,18 +436,32 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
                 "agent": agent_str,
                 "modelTier": model_tier,
                 "effort": effort,
-                "objective": args.get("objective").and_then(|v| v.as_str()).unwrap_or(task),
-                "outputShape": args.get("outputShape").and_then(|v| v.as_str()),
-                "boundaries": args.get("boundaries").and_then(|v| v.as_str()),
+                "objective": objective.unwrap_or(task),
+                "outputShape": output_shape,
+                "boundaries": boundaries,
                 "status": "running",
             });
             ctx.board
                 .append(BoardRecord::mission(&session.id, &snap.project_id, mission));
-            // The frontend opens the tab (which spawns the PTY) and injects `task`
+            // Compose structured brief and plan delivery mode. Multi-line or long
+            // briefs are written to a brief file to avoid cmd.exe truncation.
+            let brief = fleet::compose_brief(task, objective, output_shape, boundaries);
+            let delivery = fleet::plan_brief_delivery(&brief, &session.id);
+            let initial_prompt = match delivery {
+                fleet::BriefDelivery::Inline(prompt) => prompt,
+                fleet::BriefDelivery::File { prompt } => {
+                    if fleet::write_brief_file(&session.id, &brief).is_none() {
+                        fleet::fallback_inline_brief(&brief)
+                    } else {
+                        prompt
+                    }
+                }
+            };
+            // The frontend opens the tab (which spawns the PTY) and injects `initial_prompt`
             // as the worker's initial prompt — Rust can't mint a terminal Channel.
             let _ = ctx.app.emit(
                 "fleet-spawn",
-                json!({ "projectId": snap.project_id, "session": session, "task": task }),
+                json!({ "projectId": snap.project_id, "session": session, "task": initial_prompt }),
             );
             Ok(json!({
                 "id": session.id,
@@ -475,9 +492,9 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
             if ctx.store.is_private_mode() && !crate::store::can_inject(&caller, &target) {
                 return Err("access-denied: injection blocked by the sharing policy".into());
             }
-            // Trailing CR submits the prompt, as if typed by a human.
+            // Deliver multi-line text intact via bracketed paste, chunked writes, and separate CR.
             ctx.pty
-                .write(id, &format!("{text}\r"))
+                .write_pasted(id, text)
                 .map_err(|_| "worker-not-running".to_string())?;
             Ok("sent".into())
         }
@@ -753,7 +770,10 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
         }
         "task_workflow_start" => {
             let root = caller_project_root(ctx)?;
-            let id = args.get("id").and_then(|v| v.as_str()).ok_or("missing id")?;
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or("missing id")?;
             // Scaffold the shared assets first (idempotent; each takes its own lock, so they must
             // NOT be called from inside start_workflow), then attach the workflow.
             ctx.tasks.ensure_agents(&root).ok();
@@ -764,14 +784,26 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
         }
         "task_advance" => {
             let root = caller_project_root(ctx)?;
-            let id = args.get("id").and_then(|v| v.as_str()).ok_or("missing id")?;
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or("missing id")?;
             // Only the claim holder may advance.
             let snap = ctx.tasks.snapshot(&root);
-            match snap.cards.iter().find(|c| c.id == id).and_then(|c| c.claim.as_ref()) {
+            match snap
+                .cards
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.claim.as_ref())
+            {
                 Some(cl) if cl.by == ctx.conductor_id => {}
                 _ => return Err("advance requires holding this card's claim".to_string()),
             }
-            let outcome = match args.get("outcome").and_then(|v| v.as_str()).ok_or("missing outcome")? {
+            let outcome = match args
+                .get("outcome")
+                .and_then(|v| v.as_str())
+                .ok_or("missing outcome")?
+            {
                 "completed" => crate::tasks::stage_machine::Outcome::Completed,
                 "failed_checks" => crate::tasks::stage_machine::Outcome::FailedChecks,
                 "design_conflict" => crate::tasks::stage_machine::Outcome::DesignConflict,
@@ -779,7 +811,9 @@ fn dispatch_tool(name: &str, args: &Value, ctx: &Ctx) -> Result<String, String> 
                 other => return Err(format!("outcome not allowed from an agent: {other}")),
             };
             let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
-            let card = ctx.tasks.advance(&root, id, outcome, &ctx.conductor_id, note)?;
+            let card = ctx
+                .tasks
+                .advance(&root, id, outcome, &ctx.conductor_id, note)?;
             emit_board_changed(ctx);
             serde_json::to_string(&card).map_err(|e| e.to_string())
         }
@@ -1363,7 +1397,13 @@ mod tests {
                 "worker should be allowed {t}"
             );
         }
-        for denied in ["fleet_spawn", "fleet_send", "fleet_stop", "fleet_peek", "fleet_list"] {
+        for denied in [
+            "fleet_spawn",
+            "fleet_send",
+            "fleet_stop",
+            "fleet_peek",
+            "fleet_list",
+        ] {
             assert!(
                 authorize(&store, &worker.id, denied).is_err(),
                 "worker must be denied {denied}"

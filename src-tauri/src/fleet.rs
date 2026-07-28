@@ -237,6 +237,83 @@ pub fn write_persona_file(session_id: &str, persona: &str) -> Option<String> {
     Some(path.to_string_lossy().to_string())
 }
 
+/// Compose a structured markdown mission brief from structured spawn fields.
+pub fn compose_brief(
+    task: &str,
+    objective: Option<&str>,
+    output_shape: Option<&str>,
+    boundaries: Option<&str>,
+) -> String {
+    let mut brief = format!("# Mission brief\n\n## Task\n{task}");
+    if let Some(obj) = objective {
+        if !obj.is_empty() {
+            brief.push_str("\n\n## Objective\n");
+            brief.push_str(obj);
+        }
+    }
+    if let Some(shape) = output_shape {
+        if !shape.is_empty() {
+            brief.push_str("\n\n## Expected result\n");
+            brief.push_str(shape);
+        }
+    }
+    if let Some(bounds) = boundaries {
+        if !bounds.is_empty() {
+            brief.push_str("\n\n## Boundaries -- do not violate these\n");
+            brief.push_str(bounds);
+        }
+    }
+    brief
+}
+
+/// Write a worker session's brief text to a file in Conduit's data dir and return its path.
+/// Mirrors `write_persona_file`. This `data_dir()` brief file is the primary delivery mechanism
+/// for all adapters (including Claude, which creates worktrees asynchronously and ignores `AGENTS.md`
+/// in favor of `CLAUDE.md`; contrast with `hooks::write_mission_context` which writes `AGENTS.md`
+/// for non-Claude adapters). Like `write_persona_file`, brief files persist in `data_dir()`
+/// without session cleanup.
+pub fn write_brief_file(session_id: &str, brief: &str) -> Option<String> {
+    let path = crate::store::data_dir().join(format!("worker-brief-{session_id}.md"));
+    std::fs::write(&path, brief).ok()?;
+    Some(path.to_string_lossy().to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BriefDelivery {
+    Inline(String),
+    File { prompt: String },
+}
+
+/// Pure decision function: determines whether a mission brief can be delivered inline
+/// (short, single-line) or requires a brief file. Performs NO filesystem I/O.
+pub fn plan_brief_delivery(brief: &str, session_id: &str) -> BriefDelivery {
+    if brief.len() <= 400 && !brief.contains('\n') && !brief.contains('\r') {
+        BriefDelivery::Inline(brief.to_string())
+    } else {
+        let path = crate::store::data_dir().join(format!("worker-brief-{session_id}.md"));
+        let prompt = format!(
+            "Read the mission brief at {} and follow it exactly.",
+            path.to_string_lossy()
+        );
+        BriefDelivery::File { prompt }
+    }
+}
+
+/// Safe fallback when writing a brief file fails: collapses runs of whitespace and newlines
+/// into a single space and truncates to the 400-char inline budget on character boundaries.
+pub fn fallback_inline_brief(brief: &str) -> String {
+    let collapsed = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() > 400 {
+        let mut end = 400;
+        while end > 0 && !collapsed.is_char_boundary(end) {
+            end -= 1;
+        }
+        collapsed[..end].to_string()
+    } else {
+        collapsed
+    }
+}
+
 /// Maximum worker sessions the Conductor may have in a project (fan-out cap).
 pub const MAX_WORKERS: usize = 8;
 
@@ -852,5 +929,67 @@ mod tests {
         assert!(!fleet.spawn_rate_ok_with("cond-1", 2, tiny_window));
         std::thread::sleep(Duration::from_millis(30));
         assert!(fleet.spawn_rate_ok_with("cond-1", 2, tiny_window));
+    }
+
+    #[test]
+    fn plan_brief_delivery_returns_inline_for_short_single_line_brief() {
+        let short_task = "Fix the typo in README.md";
+        let delivery = plan_brief_delivery(short_task, "session-123");
+        assert_eq!(delivery, BriefDelivery::Inline(short_task.to_string()));
+    }
+
+    #[test]
+    fn plan_brief_delivery_returns_file_for_multiline_or_long_brief() {
+        let multiline = "Line 1\nLine 2";
+        let delivery1 = plan_brief_delivery(multiline, "session-124");
+        match delivery1 {
+            BriefDelivery::File { prompt } => {
+                assert!(prompt.contains("worker-brief-session-124.md"));
+                assert!(prompt.starts_with("Read the mission brief at "));
+            }
+            _ => panic!("Expected File delivery for multiline brief"),
+        }
+
+        let long_brief = "a".repeat(401);
+        let delivery2 = plan_brief_delivery(&long_brief, "session-125");
+        match delivery2 {
+            BriefDelivery::File { prompt } => {
+                assert!(prompt.contains("worker-brief-session-125.md"));
+                assert!(prompt.starts_with("Read the mission brief at "));
+            }
+            _ => panic!("Expected File delivery for >400 char brief"),
+        }
+    }
+
+    #[test]
+    fn compose_brief_includes_all_present_sections_and_omits_absent() {
+        let brief_full = compose_brief(
+            "Do task X",
+            Some("Achieve goal Y"),
+            Some("Output JSON"),
+            Some("Do not touch main.rs"),
+        );
+        assert_eq!(
+            brief_full,
+            "# Mission brief\n\n## Task\nDo task X\n\n## Objective\nAchieve goal Y\n\n## Expected result\nOutput JSON\n\n## Boundaries -- do not violate these\nDo not touch main.rs"
+        );
+
+        let brief_minimal = compose_brief("Do task X", None, None, None);
+        assert_eq!(brief_minimal, "# Mission brief\n\n## Task\nDo task X");
+        assert!(!brief_minimal.contains("## Objective"));
+        assert!(!brief_minimal.contains("## Expected result"));
+        assert!(!brief_minimal.contains("## Boundaries"));
+    }
+
+    #[test]
+    fn fallback_inline_brief_collapses_whitespace_and_truncates_safely() {
+        let multiline = "Line 1\n\n  Line 2  \n\tLine 3";
+        let fallback = fallback_inline_brief(multiline);
+        assert_eq!(fallback, "Line 1 Line 2 Line 3");
+
+        let long_multiline = "word ".repeat(100);
+        let fallback_long = fallback_inline_brief(&long_multiline);
+        assert!(fallback_long.len() <= 400);
+        assert!(!fallback_long.contains('\n'));
     }
 }
