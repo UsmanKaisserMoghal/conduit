@@ -237,6 +237,62 @@ pub fn write_persona_file(session_id: &str, persona: &str) -> Option<String> {
     Some(path.to_string_lossy().to_string())
 }
 
+/// Compose a structured markdown mission brief from structured spawn fields.
+pub fn compose_brief(
+    task: &str,
+    objective: Option<&str>,
+    output_shape: Option<&str>,
+    boundaries: Option<&str>,
+) -> String {
+    let mut brief = format!("# Mission brief\n\n## Task\n{task}");
+    if let Some(obj) = objective {
+        if !obj.is_empty() {
+            brief.push_str("\n\n## Objective\n");
+            brief.push_str(obj);
+        }
+    }
+    if let Some(shape) = output_shape {
+        if !shape.is_empty() {
+            brief.push_str("\n\n## Expected result\n");
+            brief.push_str(shape);
+        }
+    }
+    if let Some(bounds) = boundaries {
+        if !bounds.is_empty() {
+            brief.push_str("\n\n## Boundaries -- do not violate these\n");
+            brief.push_str(bounds);
+        }
+    }
+    brief
+}
+
+/// Write a worker session's brief text to a file in Conduit's data dir and return its path.
+/// Mirrors `write_persona_file`. Brief files persist in `data_dir()` alongside persona files.
+pub fn write_brief_file(session_id: &str, brief: &str) -> Option<String> {
+    let path = crate::store::data_dir().join(format!("worker-brief-{session_id}.md"));
+    std::fs::write(&path, brief).ok()?;
+    Some(path.to_string_lossy().to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BriefDelivery {
+    Inline(String),
+    File { path: String, prompt: String },
+}
+
+/// Determine whether a mission brief can be delivered inline in the command line (short, single-line)
+/// or must be written to a brief file and referenced via initial prompt.
+pub fn plan_brief_delivery(brief: &str, session_id: &str) -> BriefDelivery {
+    if brief.len() <= 400 && !brief.contains('\n') && !brief.contains('\r') {
+        BriefDelivery::Inline(brief.to_string())
+    } else if let Some(path) = write_brief_file(session_id, brief) {
+        let prompt = format!("Read the mission brief at {path} and follow it exactly.");
+        BriefDelivery::File { path, prompt }
+    } else {
+        BriefDelivery::Inline(brief.to_string())
+    }
+}
+
 /// Maximum worker sessions the Conductor may have in a project (fan-out cap).
 pub const MAX_WORKERS: usize = 8;
 
@@ -852,5 +908,63 @@ mod tests {
         assert!(!fleet.spawn_rate_ok_with("cond-1", 2, tiny_window));
         std::thread::sleep(Duration::from_millis(30));
         assert!(fleet.spawn_rate_ok_with("cond-1", 2, tiny_window));
+    }
+
+    #[test]
+    fn plan_brief_delivery_returns_inline_for_short_single_line_brief() {
+        let short_task = "Fix the typo in README.md";
+        let delivery = plan_brief_delivery(short_task, "session-123");
+        assert_eq!(delivery, BriefDelivery::Inline(short_task.to_string()));
+    }
+
+    #[test]
+    fn plan_brief_delivery_returns_file_for_multiline_or_long_brief() {
+        let multiline = "Line 1\nLine 2";
+        let delivery1 = plan_brief_delivery(multiline, "session-124");
+        match delivery1 {
+            BriefDelivery::File { path, prompt } => {
+                assert!(path.contains("worker-brief-session-124.md"));
+                assert_eq!(
+                    prompt,
+                    format!("Read the mission brief at {path} and follow it exactly.")
+                );
+                let content = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(content, multiline);
+            }
+            _ => panic!("Expected File delivery for multiline brief"),
+        }
+
+        let long_brief = "a".repeat(401);
+        let delivery2 = plan_brief_delivery(&long_brief, "session-125");
+        match delivery2 {
+            BriefDelivery::File { path, prompt } => {
+                assert!(path.contains("worker-brief-session-125.md"));
+                assert_eq!(
+                    prompt,
+                    format!("Read the mission brief at {path} and follow it exactly.")
+                );
+            }
+            _ => panic!("Expected File delivery for >400 char brief"),
+        }
+    }
+
+    #[test]
+    fn compose_brief_includes_all_present_sections_and_omits_absent() {
+        let brief_full = compose_brief(
+            "Do task X",
+            Some("Achieve goal Y"),
+            Some("Output JSON"),
+            Some("Do not touch main.rs"),
+        );
+        assert_eq!(
+            brief_full,
+            "# Mission brief\n\n## Task\nDo task X\n\n## Objective\nAchieve goal Y\n\n## Expected result\nOutput JSON\n\n## Boundaries -- do not violate these\nDo not touch main.rs"
+        );
+
+        let brief_minimal = compose_brief("Do task X", None, None, None);
+        assert_eq!(brief_minimal, "# Mission brief\n\n## Task\nDo task X");
+        assert!(!brief_minimal.contains("## Objective"));
+        assert!(!brief_minimal.contains("## Expected result"));
+        assert!(!brief_minimal.contains("## Boundaries"));
     }
 }
