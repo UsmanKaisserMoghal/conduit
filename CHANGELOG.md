@@ -59,6 +59,12 @@ All notable changes to Conduit are documented here. This project uses
 - **Added — Agents can show you a file.** A Claude or Command Code session can now open a
   file in Conduit's editor, at a line if it helps, instead of only telling you its path.
   Ask "show me that file". Only files inside a project's folder can be opened.
+- **Fixed — Claude usage read 1% as 100%.** Low usage was misread, so a 5-hour window you
+  had just started could show as "limit reached" on the phone, and the desktop meters were
+  far too high early in each window (0.5% showed as 50%). Usage is now read as the
+  percentage Claude reports.
+- **Changed — the phone's "limit reached" notice can be closed.** It stays closed until
+  that limit resets or another one is reached.
 
 ## 0.58.0 — 2026-12-01
 
